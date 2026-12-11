@@ -11,11 +11,13 @@ import InvestorInterest from "@/components/sections/InvestorInterest";
 import DemoRequestForm from "@/components/forms/DemoRequestForm";
 
 export default function Home() {
+  const discoveryOnly = process.env.PSE_BOOKING_MODE === "discovery";
+  const bookingLabel = discoveryOnly ? "Request a Discovery Call" : undefined;
   return (
     <div>
-      <Navbar />
+      <Navbar bookingLabel={bookingLabel} />
       <main>
-        <Hero />
+        <Hero bookingLabel={bookingLabel} />
         <TrustBar />
         <CredibilityStrip />
         <IndustryBar />
@@ -23,9 +25,9 @@ export default function Home() {
         <ChapAI />
         <InsightCarousel />
         <InvestorInterest />
-        <DemoRequestForm />
+        <DemoRequestForm heading={bookingLabel} submitLabel={bookingLabel} initialDiscoveryOnly={discoveryOnly} />
       </main>
-      <Footer />
+      <Footer bookingLabel={bookingLabel} />
     </div>
   );
 }

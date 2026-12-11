@@ -22,8 +22,26 @@ import { sql } from "@vercel/postgres";
 // Scheduling URL
 // ---------------------------------------------------------------------------
 
+function activeBookingBase(): string | undefined {
+  if (process.env.PSE_BOOKING_MODE !== "discovery") return process.env.CALCOM_EVENT_URL;
+
+  // Discovery must be attributable. Never fall back to a demo URL.
+  if (!process.env.LINK_SIGNING_SECRET || !process.env.CALCOM_DISCOVERY_EVENT_URL) return;
+  try {
+    const url = new URL(process.env.CALCOM_DISCOVERY_EVENT_URL);
+    const path = url.pathname.replace(/\/$/, "");
+    const demo = process.env.CALCOM_EVENT_URL ? new URL(process.env.CALCOM_EVENT_URL) : null;
+    if (url.origin !== "https://cal.com" || url.username || url.password ||
+        url.search || url.hash || !/^\/[a-z0-9-]+\/[a-z0-9-]+$/i.test(path) ||
+        path === demo?.pathname.replace(/\/$/, "")) return;
+    return url.href;
+  } catch {
+    return;
+  }
+}
+
 export function schedulingConfigured(): boolean {
-  return Boolean(process.env.CALCOM_EVENT_URL);
+  return Boolean(activeBookingBase());
 }
 
 /**
@@ -37,7 +55,7 @@ export function buildSchedulingUrl(lead: {
   firstName?: string | null;
   lastName?: string | null;
 }): string | null {
-  const base = process.env.CALCOM_EVENT_URL;
+  const base = activeBookingBase();
   if (!base) return null;
 
   const url = new URL(base);

@@ -8,7 +8,7 @@ import { nextInFocusCycle, visibleFocusables } from "@/lib/ui/focusCycle";
 
 export const MOBILE_MENU_ID = "mobile-navigation-menu";
 
-export default function Navbar() {
+export default function Navbar({ bookingLabel = "Request a Demo" }: { bookingLabel?: string } = {}) {
   // menuOpen must remain the first useState call (see investorLinks test).
   const [menuOpen, setMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
@@ -101,7 +101,7 @@ export default function Navbar() {
               href={DEMO_ANCHOR}
               className="inline-flex items-center gap-2 px-5 py-2 rounded-md text-[13px] font-semibold bg-navy text-white hover:bg-navy-dark hover:-translate-y-px transition-all tracking-[0.01em]"
             >
-              Request a Demo
+              {bookingLabel}
             </a>
           </div>
 
@@ -147,7 +147,7 @@ export default function Navbar() {
             onClick={() => setMenuOpen(false)}
             className="mt-4 inline-block text-center px-6 py-3.5 rounded-md text-[15px] font-semibold bg-navy text-white"
           >
-            Request a Demo
+            {bookingLabel}
           </a>
         </div>
       )}

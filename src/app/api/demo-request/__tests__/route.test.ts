@@ -63,6 +63,9 @@ beforeEach(() => {
   // The unconfigured case is tested explicitly below.
   vi.stubEnv("PSE_OVERVIEW_VIDEO_URL", "https://video.example/pse-overview");
   vi.stubEnv("CALCOM_EVENT_URL", "");
+  vi.stubEnv("PSE_BOOKING_MODE", "");
+  vi.stubEnv("CALCOM_DISCOVERY_EVENT_URL", "");
+  vi.stubEnv("LINK_SIGNING_SECRET", "");
   mockLimit.mockResolvedValue({ allowed: true, count: 1 });
   mockCreateLead.mockResolvedValue({ id: 42 });
   mockTransition.mockResolvedValue({
@@ -334,5 +337,47 @@ describe("POST /api/demo-request", () => {
     });
     const res = await POST(req);
     expect(res.status).toBe(400);
+  });
+});
+
+describe("temporary PSE discovery-first intake", () => {
+  const demo = "https://cal.com/founder/30min";
+  const discovery = "https://cal.com/founder/pse-discovery-call";
+  beforeEach(() => {
+    vi.stubEnv("PSE_BOOKING_MODE", "discovery");
+    vi.stubEnv("CALCOM_EVENT_URL", demo);
+    vi.stubEnv("CALCOM_DISCOVERY_EVENT_URL", discovery);
+    vi.stubEnv("LINK_SIGNING_SECRET", "synthetic-only-test-key");
+  });
+  it("returns the discovery link and sends the same CTA without a demo or video", async () => {
+    const response = await POST(makeRequest(VALID_BODY));
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.discoveryOnly).toBe(true);
+    const url = new URL(body.schedulingUrl);
+    expect(url.origin + url.pathname).toBe(discovery);
+    expect(url.searchParams.get("metadata[leadRef]")).toBe("42.abc");
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    expect(mockTransition).not.toHaveBeenCalled();
+    const html = mockSend.mock.calls[1][0].html;
+    expect(html).toContain("Book a 15-minute PSE discovery call");
+    expect(html).toContain(discovery);
+    expect(html).not.toContain(demo);
+    expect(html).not.toContain("video.example");
+  });
+  it.each(["", demo + "/", "https://cal.com.evil.test/founder/discovery", "http://cal.com/founder/discovery", discovery + "?metadata[leadRef]=bad"])(
+    "acknowledges receipt without fallback when the discovery URL is invalid: %s",
+    async (bad) => {
+      vi.stubEnv("CALCOM_DISCOVERY_EVENT_URL", bad);
+      expect(await (await POST(makeRequest(VALID_BODY))).json()).toEqual({ success: true, discoveryOnly: true });
+      expect(mockSend).toHaveBeenCalledTimes(2);
+      expect(mockSend.mock.calls[1][0].html).not.toContain("Book a 15-minute PSE discovery call");
+      expect(mockSend.mock.calls[1][0].html).not.toContain(demo);
+    }
+  );
+  it("does not emit an unattributable link when signing is unconfigured", async () => {
+    vi.stubEnv("LINK_SIGNING_SECRET", "");
+    expect(await (await POST(makeRequest(VALID_BODY))).json()).toEqual({ success: true, discoveryOnly: true });
+    expect(mockSend.mock.calls[1][0].html).not.toContain(discovery);
   });
 });

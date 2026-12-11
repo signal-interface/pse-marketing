@@ -132,6 +132,8 @@ function journeyVideoUrl(leadId: number): string | undefined {
 }
 
 export async function POST(request: NextRequest) {
+  const discoveryOnly = process.env.PSE_BOOKING_MODE === "discovery";
+  const successBody = discoveryOnly ? { ...GENERIC_SUCCESS, discoveryOnly: true } : GENERIC_SUCCESS;
   const requestId = crypto.randomUUID();
 
   // Fail closed: the IP rate limit depends on salted hashing. Without the
@@ -157,7 +159,7 @@ export async function POST(request: NextRequest) {
     // Honeypot (either field name) — generic success, no side effects,
     // no disclosure.
     if (record.website || record.ref_120) {
-      return NextResponse.json(GENERIC_SUCCESS);
+      return NextResponse.json(successBody);
     }
 
     const validated = validate(record);
@@ -186,7 +188,7 @@ export async function POST(request: NextRequest) {
     );
     if (!emailLimit.allowed) {
       console.log(`[demo-request:${requestId}] duplicate email suppressed`);
-      return NextResponse.json(GENERIC_SUCCESS);
+      return NextResponse.json(successBody);
     }
 
     const emailDomainType = classifyEmailDomain(input.email);
@@ -202,7 +204,7 @@ export async function POST(request: NextRequest) {
       }
     );
 
-    const videoUrl = journeyVideoUrl(lead.id);
+    const videoUrl = discoveryOnly ? undefined : journeyVideoUrl(lead.id);
     // Booking is available immediately after lead capture. It does not
     // depend on video engagement or questionnaire completion. Fail softly
     // on missing/malformed calendar configuration: the durable lead and
@@ -270,7 +272,7 @@ export async function POST(request: NextRequest) {
             replyTo: "info@payrollsynergyexperts.com",
             to: input.email,
             subject: "Your PSE overview and next steps",
-            html: journeyEmailHtml({ firstName: input.firstName, videoUrl, schedulingUrl }),
+            html: journeyEmailHtml({ firstName: input.firstName, videoUrl, schedulingUrl, discoveryOnly }),
           }),
         },
       ];
@@ -331,8 +333,8 @@ export async function POST(request: NextRequest) {
     // Honeypots and duplicate submissions retain the generic response.
     // Never expose lead IDs, authorization tokens or internal state.
     return NextResponse.json(schedulingUrl
-      ? { success: true, schedulingUrl }
-      : GENERIC_SUCCESS);
+      ? { ...successBody, schedulingUrl }
+      : successBody);
   } catch (error) {
     console.error(`[demo-request:${requestId}] error:`, error);
     return NextResponse.json({ error: "server_error" }, { status: 500 });
