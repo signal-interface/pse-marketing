@@ -19,8 +19,8 @@ vi.mock("@vercel/postgres", () => ({
       return { rows: [{
         id: 1, delivery_key: v[0], trigger_event: v[1], booking_uid: v[2],
         previous_booking_uid: v[3], start_time: v[4], end_time: v[5],
-        lead_id: v[6] ? state.leadId : null,
-        state: v[6] && state.leadId === null ? "REVIEW" : "PENDING",
+        lead_id: v[7] ? state.leadId : null,
+        state: v[7] && state.leadId === null ? "REVIEW" : "PENDING",
       }] };
     }
     if (text.includes("calendar_webhook_deliveries") && !text.startsWith("SELECT id FROM demo_requests")) return { rows: [] };
@@ -172,7 +172,7 @@ describe("POST /api/webhooks/calendar", () => {
   const ref = () => new URL(buildSchedulingUrl({ id: 42, email: "jane@acme.com" })!)
     .searchParams.get("metadata[leadRef]")!;
   // Values bound into the capture statement that can identify a lead.
-  const claim = () => ({ refLeadId: state.captured[0][8], email: state.captured[0][10] });
+  const claim = () => ({ refLeadId: state.captured[0][10], email: state.captured[0][12] });
 
   it("rejects invalid signatures without recording anything", async () => {
     const res = await POST(signedRequest(bookingPayload("BOOKING_CREATED"), { badSignature: true }));

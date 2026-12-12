@@ -223,7 +223,8 @@ async function findLeadByBooking(uid: string, previousUid: string | null): Promi
     SELECT id FROM demo_requests WHERE calendar_event_id IN (${uid}, ${previousUid})
     UNION
     SELECT lead_id FROM calendar_webhook_deliveries
-    WHERE lead_id IS NOT NULL AND booking_uid IN (${uid}, ${previousUid})
+    WHERE lead_id IS NOT NULL AND (
+      booking_uid IN (${uid}, ${previousUid}) OR previous_booking_uid IN (${uid}, ${previousUid}))
     LIMIT 2
   `;
   return rows.length === 1 ? (rows[0].id as number) : null;
@@ -273,7 +274,8 @@ async function replayPending(requestId: string): Promise<void> {
               AND l.id = COALESCE(d.lead_id, l.id))
           OR EXISTS (SELECT 1 FROM calendar_webhook_deliveries o
             WHERE o.lead_id IS NOT NULL AND o.id <> d.id
-              AND o.booking_uid IN (d.booking_uid, d.previous_booking_uid)
+              AND (o.booking_uid IN (d.booking_uid, d.previous_booking_uid)
+                OR o.previous_booking_uid IN (d.booking_uid, d.previous_booking_uid))
               AND o.lead_id = COALESCE(d.lead_id, o.lead_id)))
         ORDER BY d.id LIMIT 50
       `;
@@ -304,6 +306,8 @@ export async function processCalendarDelivery(
   // UID after capture, so a concurrent delivery cannot be missed.
   const needsAttribution = event.trigger === "BOOKING_CREATED" || event.leadRef !== undefined;
   const claim = attributionClaim(event);
+  // Without a readable time a booking cannot be ranked or judged current.
+  const unreadableTime = event.trigger !== "BOOKING_CANCELLED" && Number.isNaN(Date.parse(event.startTime ?? ""));
   const key = `${event.trigger}:${externalIdFor(event)}`;
 
   // Attribution and capture are one statement: if the database is reachable the
@@ -316,8 +320,10 @@ export async function processCalendarDelivery(
     SELECT ${key}::text, ${event.trigger}::text, ${event.bookingUid}::text,
            ${event.previousBookingUid ?? null}::text, ${event.startTime ?? null}::text,
            ${event.endTime ?? null}::text, claim.lead_id,
-           CASE WHEN ${needsAttribution}::boolean AND claim.lead_id IS NULL THEN 'REVIEW' ELSE 'PENDING' END,
-           CASE WHEN ${needsAttribution}::boolean AND claim.lead_id IS NULL THEN 'unattributed' END
+           CASE WHEN ${unreadableTime}::boolean OR (${needsAttribution}::boolean AND claim.lead_id IS NULL)
+                THEN 'REVIEW' ELSE 'PENDING' END,
+           CASE WHEN ${needsAttribution}::boolean AND claim.lead_id IS NULL THEN 'unattributed'
+                WHEN ${unreadableTime}::boolean THEN 'unreadable_time' END
     FROM (SELECT COALESCE(
       (SELECT l.id FROM demo_requests l
        WHERE l.id = ${claim.refLeadId}::bigint

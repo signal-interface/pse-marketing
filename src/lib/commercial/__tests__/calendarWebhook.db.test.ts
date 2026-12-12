@@ -93,8 +93,8 @@ async function send(trigger: string, payload: Record<string, unknown>) {
   }));
   return { status: res.status, ...(await res.json()) };
 }
-const created = (id: number, email: string, uid: string) =>
-  send("BOOKING_CREATED", { uid, attendees: [{ email }], metadata: { leadRef: refFor(id, email) } });
+const created = (id: number, email: string, uid: string, startTime = FUTURE) =>
+  send("BOOKING_CREATED", { uid, startTime, attendees: [{ email }], metadata: { leadRef: refFor(id, email) } });
 const moved = (from: string, to: string, startTime = FUTURE) =>
   send("BOOKING_RESCHEDULED", { uid: to, rescheduleUid: from, startTime });
 const cancelled = (uid: string) => send("BOOKING_CANCELLED", { uid });
@@ -233,7 +233,8 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
     await send("BOOKING_CREATED", { uid: "C", startTime: "2020-01-01T00:00:00Z",
       attendees: [{ email: "p@t.co" }], metadata: { leadRef: refFor(id, "p@t.co") } });
     await cancelled("A");
-    expect(await lead(id)).toEqual({ status: "NURTURE", uid: "A" });
+    // C was never cancelled, so it stays the reference; the lead is not reopened.
+    expect(await lead(id)).toEqual({ status: "NURTURE", uid: "C" });
   });
 
   it("never matches a supplied bad reference by email, now or on replay", async () => {
@@ -506,18 +507,26 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
       await h.pool.query("TRUNCATE demo_requests RESTART IDENTITY CASCADE");
       const id = await addLead("fuzz@t.co");
       const live: string[] = ["u0"];
-      const steps: (() => Promise<unknown>)[] = [() => created(id, "fuzz@t.co", "u0")];
+      const dropped: string[] = [];
+      const start = new Map<string, string>();
+      const at = (uid: string) => {
+        if (!start.has(uid)) start.set(uid, new Date(Date.UTC(2099, 0, 1 + rand(300), start.size)).toISOString());
+        return start.get(uid)!;
+      };
+      const first = at("u0");
+      const steps: (() => Promise<unknown>)[] = [() => created(id, "fuzz@t.co", "u0", first)];
       const names = ["+u0"];
       for (let n = 1, total = 2 + rand(6); n < total; n++) {
         const uid = `u${n}`;
+        const time = at(uid);
         const roll = rand(3);
         if (live.length === 0 || roll === 0) {
-          steps.push(() => created(id, "fuzz@t.co", uid)); live.push(uid); names.push(`+${uid}`);
+          steps.push(() => created(id, "fuzz@t.co", uid, time)); live.push(uid); names.push(`+${uid}`);
           continue;
         }
         const [target] = live.splice(rand(live.length), 1);
-        if (roll === 1) { steps.push(() => moved(target, uid)); live.push(uid); names.push(`${target}>${uid}`); }
-        else { steps.push(() => cancelled(target)); names.push(`-${target}`); }
+        if (roll === 1) { steps.push(() => moved(target, uid, time)); live.push(uid); names.push(`${target}>${uid}`); }
+        else { steps.push(() => cancelled(target)); dropped.push(target); names.push(`-${target}`); }
       }
       const order = steps.map((_, i) => i);
       order.push(...order.filter(() => rand(4) === 0));
@@ -529,13 +538,61 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
       const got = await lead(id);
       const open = (await deliveries()).filter((d) => !d.endsWith("APPLIED")).length;
       const trail = (await events(id)).filter((e) => e.startsWith("MEETING_")).length;
+      const byTime = (uids: string[]) => [...uids].sort((a, b) => start.get(a)!.localeCompare(start.get(b)!));
       const ok = live.length
-        ? got.status === "MEETING_SCHEDULED" && live.includes(got.uid)
-        : got.status === "NURTURE";
+        ? got.status === "MEETING_SCHEDULED" && got.uid === byTime(live)[0]
+        : got.status === "NURTURE" && got.uid === byTime(dropped).at(-1);
       if (!ok || open || trail !== steps.length) {
         wrong.push(`${order.map((k) => names[k]).join(" ")} => ${got.status} ${got.uid} live=${live} open=${open} events=${trail}/${steps.length}`);
       }
     }
     expect(wrong).toEqual([]);
   }, 600_000);
+
+  it("never lets a delivery held for review become the active booking", async () => {
+    const id = await addLead("rev@t.co");
+    await created(id, "rev@t.co", "A");
+    await h.pool.query("UPDATE demo_requests SET lead_status = 'DISCOVERY_COMPLETE' WHERE id = $1", [id]);
+    expect(await moved("A", "B")).toMatchObject({ handled: false });
+    await h.pool.query("UPDATE demo_requests SET lead_status = 'NURTURE' WHERE id = $1", [id]);
+    await created(id, "rev@t.co", "C");
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "C" });
+    await cancelled("C");
+    expect((await lead(id)).status).toBe("NURTURE");
+    expect(await deliveries()).toContain("RESCHEDULED B REVIEW");
+  });
+
+  it("settles late events about a booking that predates the ledger", async () => {
+    const id = await addLead("old@t.co", "MEETING_SCHEDULED");
+    await h.pool.query("UPDATE demo_requests SET calendar_event_id = 'A' WHERE id = $1", [id]);
+    expect(await moved("A", "B")).toEqual(BOOKED);
+    expect(await cancelled("A")).toEqual(BOOKED);
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "B" });
+    expect(await cancelled("B")).toEqual(BOOKED);
+    expect(await lead(id)).toEqual({ status: "NURTURE", uid: "B" });
+    expect((await deliveries()).every((d) => d.endsWith("APPLIED"))).toBe(true);
+  });
+
+  it.each([[null], [""], ["not a time"]])("sends any booking with unreadable time %j to review", async (startTime) => {
+    const id = await addLead("bad@t.co");
+    expect(await send("BOOKING_CREATED", { uid: "X", startTime, attendees: [{ email: "bad@t.co" }],
+      metadata: { leadRef: refFor(id, "bad@t.co") } })).toMatchObject({ handled: false });
+    expect(await lead(id)).toEqual({ status: "NEW", uid: null });
+    await created(id, "bad@t.co", "A");
+    expect(await send("BOOKING_RESCHEDULED", { uid: "B", rescheduleUid: "A", startTime })).toMatchObject({ handled: false });
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "A" });
+    expect((await deliveries()).filter((d) => d.endsWith("REVIEW"))).toEqual(["CREATED X REVIEW", "RESCHEDULED B REVIEW"]);
+  });
+
+  it("keeps the same reference whatever the order when every booking has ended", async () => {
+    const uids = new Set<string>();
+    for (const order of permutations(["+A", "-A", "+D", "-D"])) {
+      await h.pool.query("TRUNCATE demo_requests RESTART IDENTITY CASCADE");
+      const id = await addLead("end@t.co");
+      for (const step of order) await (step[0] === "+" ? created(id, "end@t.co", step[1]) : cancelled(step[1]));
+      const got = await lead(id);
+      uids.add(`${got.status} ${got.uid}`);
+    }
+    expect([...uids]).toEqual(["NURTURE D"]);
+  });
 });

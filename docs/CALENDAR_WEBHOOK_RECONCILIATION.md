@@ -7,9 +7,9 @@ from all of its stored deliveries, so arrival order does not matter.
 
 | State | Meaning | Action |
 |---|---|---|
-| `APPLIED` | Counted in the lead's booking history and recorded in `lead_events`. The lead shows one live booking even if it has several | None |
+| `APPLIED` | Counted in the lead's booking history and recorded in `lead_events`. The lead shows its next live booking even if it has several | None |
 | `PENDING` | Waiting for an earlier delivery, or interrupted | Replays on the next delivery and hourly (`/api/cron/calendar-replay`) |
-| `REVIEW` | Not attributable (`unattributed`), not permitted (`invalid_transition`), about a lead that has since moved on (`lead_progressed`), or would reopen a nurtured lead without a future time (`start_time_passed`) | Operator decides |
+| `REVIEW` | Not attributable (`unattributed`), without a readable start time (`unreadable_time`), not permitted (`invalid_transition`), about a lead that has since moved on (`lead_progressed`), or would reopen a nurtured lead without a future time (`start_time_passed`) | Operator decides |
 
 ## Daily check while bookings are open
 

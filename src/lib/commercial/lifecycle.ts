@@ -312,55 +312,62 @@ export function deriveBookingOutcome(
   currentUid: string | null
 ): BookingOutcome {
   // Bookings known to be this lead's: created ones, the stored one, and
-  // everything a reschedule leads to from there.
+  // everything reschedules connect to those, in either direction.
   const known = new Set(rows.filter((r) => r.trigger_event === "BOOKING_CREATED").map((r) => r.booking_uid));
   if (currentUid) known.add(currentUid);
   const moves = rows.filter((r) => r.trigger_event === "BOOKING_RESCHEDULED");
   for (let size = -1; size !== known.size; ) {
     size = known.size;
-    for (const m of moves) if (m.previous_booking_uid && known.has(m.previous_booking_uid)) known.add(m.booking_uid);
+    for (const m of moves) {
+      if (!m.previous_booking_uid) continue;
+      if (known.has(m.previous_booking_uid)) known.add(m.booking_uid);
+      if (known.has(m.booking_uid)) known.add(m.previous_booking_uid);
+    }
   }
   const linked = rows.filter((r) => known.has(r.booking_uid));
   const connected = new Set(linked.map((r) => r.id));
 
-  const replacedBy = new Map<string, string>();
+  // Every linked delivery can end a booking, including one held for review,
+  // but a booking held for review is never offered as a meeting.
   const ended = new Set<string>();
+  const replaced = new Set<string>();
   for (const r of linked) {
     if (r.trigger_event === "BOOKING_CANCELLED") ended.add(r.booking_uid);
     if (r.trigger_event === "BOOKING_RESCHEDULED" && r.previous_booking_uid && r.previous_booking_uid !== r.booking_uid) {
       ended.add(r.previous_booking_uid);
-      replacedBy.set(r.previous_booking_uid, r.booking_uid);
+      replaced.add(r.previous_booking_uid);
     }
   }
-  const bookings = linked.filter((r) => r.trigger_event !== "BOOKING_CANCELLED");
-  const live = bookings.filter((r) => !ended.has(r.booking_uid));
   const isNew = (r: LedgerRow) => r.state === "PENDING";
-  const freshLive = live.filter(isNew);
-  const follow = (uid: string | null) => {
-    const seen = new Set<string>();
-    while (uid && replacedBy.has(uid) && !seen.has(uid)) { seen.add(uid); uid = replacedBy.get(uid)!; }
-    return uid;
-  };
-  // Prefer what the current booking became, then the newest.
+  const bookings = linked
+    .filter((r) => r.trigger_event !== "BOOKING_CANCELLED" && r.state !== "REVIEW")
+    .sort((a, b) => Date.parse(a.start_time ?? "") - Date.parse(b.start_time ?? "") || (a.booking_uid < b.booking_uid ? -1 : 1));
+  const live = bookings.filter((r) => !ended.has(r.booking_uid));
+  // Chosen by meeting time, never by arrival: the next meeting, else the latest.
   const pick = (from_: LedgerRow[]) =>
-    from_.find((r) => r.booking_uid === follow(currentUid))?.booking_uid ?? from_.at(-1)?.booking_uid ?? null;
-  const lastKnown = follow(currentUid) ?? follow(bookings.at(-1)?.booking_uid ?? null);
+    (from_.find((r) => isFuture(r.start_time)) ?? from_.at(-1))?.booking_uid ?? null;
+  const lastKnown = pick(live) ?? bookings.filter((r) => !replaced.has(r.booking_uid)).at(-1)?.booking_uid ?? currentUid;
   const result = (status: LeadStatus, bookingUid: string | null): BookingOutcome =>
     ({ connected, status, bookingUid, review: null });
   const review = (reason: string): BookingOutcome =>
     ({ connected, status: from, bookingUid: currentUid, review: reason });
 
   if (from === "MEETING_SCHEDULED") {
-    // The stored booking stands until the ledger says it ended.
-    if (currentUid && !ended.has(currentUid)) return result(from, currentUid);
+    if (currentUid && !ended.has(currentUid)) {
+      // A stored booking that predates the ledger stands until it ends.
+      return result(from, live.some((r) => r.booking_uid === currentUid) ? pick(live) : currentUid);
+    }
+    // A meeting reported now counts even if its time just passed: it was held.
+    // One reported earlier does not come back once its time has gone.
     const next = pick(live.filter((r) => isNew(r) || isFuture(r.start_time)));
     return next ? result(from, next) : result("NURTURE", lastKnown);
   }
   if (from === "NURTURE") {
     // Only a newly reported meeting that is still ahead reopens the lead.
-    if (freshLive.length === 0) return result(from, lastKnown);
-    const next = pick(freshLive.filter((r) => isFuture(r.start_time)));
-    return next ? result("MEETING_SCHEDULED", next) : review("start_time_passed");
+    const fresh = live.filter(isNew);
+    if (fresh.length === 0) return result(from, lastKnown);
+    return fresh.some((r) => isFuture(r.start_time))
+      ? result("MEETING_SCHEDULED", pick(live)) : review("start_time_passed");
   }
   // Any other stage: a new booking may start a meeting, but a late change to
   // an old meeting must not undo later sales progress.
@@ -398,7 +405,9 @@ export async function settleLeadBookings(leadId: number, ctx: EventContext): Pro
           d.booking_uid = ${currentUid} OR d.previous_booking_uid = ${currentUid}
           OR EXISTS (
             SELECT 1 FROM calendar_webhook_deliveries o
-            WHERE o.lead_id = ${leadId} AND o.booking_uid IN (d.booking_uid, d.previous_booking_uid)))
+            WHERE o.lead_id = ${leadId} AND (
+              o.booking_uid IN (d.booking_uid, d.previous_booking_uid)
+              OR o.previous_booking_uid IN (d.booking_uid, d.previous_booking_uid))))
         RETURNING d.id
       `;
       claimed = rows.length;
