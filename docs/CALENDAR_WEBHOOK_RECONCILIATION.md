@@ -30,12 +30,16 @@ gets a 500 and the function log has `UNCAPTURED <trigger> <booking uid>`.
 Run weekly while bookings are open, and after any database incident or
 `UNCAPTURED` log line:
 
-1. In Cal.com open Bookings (upcoming, past and cancelled) for the discovery
-   event since the last check and copy each booking UID, one per line.
-2. `POSTGRES_URL_NON_POOLING=... node scripts/reconcile-calendar.mjs < uids.txt`.
-   It is read-only and compares against every delivery in every state.
-3. For each `MISSING` UID, redeliver from Cal.com if it offers that; repeated
-   deliveries are safe. Otherwise handle the meeting from Cal.com directly.
+1. In Cal.com open Bookings for the discovery event. For every booking made or
+   changed since the last check, write one line: `<booking uid> active` or
+   `<booking uid> cancelled`. Cal.com shows the original of a rescheduled
+   booking as cancelled; enter it that way, plus its replacement.
+2. `POSTGRES_URL_NON_POOLING=... node scripts/reconcile-calendar.mjs < bookings.txt`.
+   It is read-only and exits non-zero on any difference.
+3. `MISSING` means a booking, reschedule or cancellation never arrived.
+   Redeliver it from Cal.com if that is offered; repeated deliveries are safe.
+   Otherwise handle the meeting from Cal.com directly. `CONFLICT` and `OPEN`
+   need the same manual look.
 
 Never edit `lead_status` by hand.
 
@@ -54,9 +58,13 @@ The hourly replay logs a `calendar-replay` warning with the open counts.
    `CRON_SECRET` and `CALCOM_DISCOVERY_EVENT_URL` in production. Confirm the URL
    opens the 15-minute event.
 5. Build with `PSE_BOOKING_MODE` unset. Confirm a signed Cal.com delivery is
-   accepted, the replay route answers 200 with its secret and 401 without it,
-   and `reconcile-calendar.mjs` runs clean.
+   accepted, the webhook on the discovery event has all three booking triggers
+   active, an actual scheduled replay appears in the logs, and the replay route
+   answers 401 without its secret. `reconcile-calendar.mjs` must run clean.
 6. Only then build with `PSE_BOOKING_MODE=discovery`. Changing the flag always
    needs a new build.
+
+The webhook is registered on the discovery event only. The 30-minute event has
+none, so its existing and future bookings are still tracked by hand in Cal.com.
 
 To roll back, promote the previous deployment. Stored deliveries stay intact.

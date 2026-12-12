@@ -332,10 +332,8 @@ export async function applyCalendarEvent(
       await client.sql`ROLLBACK`;
       return { ok: false, reason: "booking_mismatch" };
     }
-    const to: LeadStatus | null =
-      eventType === "MEETING_BOOKED" ? "MEETING_SCHEDULED"
-      : eventType === "MEETING_CANCELLED" ? "NURTURE"
-      : null;
+    const to: LeadStatus =
+      eventType === "MEETING_CANCELLED" ? "NURTURE" : "MEETING_SCHEDULED";
 
     // Late cancellation/reschedule for an older booking must not mutate the
     // newest calendar state. If the event is not yet matched, do not guess.
@@ -349,6 +347,12 @@ export async function applyCalendarEvent(
     }
     // A delayed change to an old meeting must not undo later sales progress.
     if (eventType !== "MEETING_BOOKED" && from !== "MEETING_SCHEDULED" && from !== "NURTURE") {
+      await client.sql`ROLLBACK`;
+      return { ok: false, reason: "lead_progressed" };
+    }
+    // A live replacement reopens a nurtured lead; a meeting already past does not.
+    if (from === "NURTURE" && to === "MEETING_SCHEDULED" &&
+        Date.parse(String(ctx.metadata?.startTime ?? "")) <= Date.now()) {
       await client.sql`ROLLBACK`;
       return { ok: false, reason: "lead_progressed" };
     }
@@ -372,12 +376,13 @@ export async function applyCalendarEvent(
     // Check transitions AFTER duplicate detection. A replay of an already
     // committed booking must remain idempotent even if subsequent legitimate
     // steps moved the lead to DISCOVERY_COMPLETE or QUALIFIED.
-    if (to !== null && to !== from && !canTransition(from, to)) {
+    if (to !== from && !canTransition(from, to)) {
       await client.sql`ROLLBACK`;
       return { ok: false, reason: "invalid_transition" };
     }
 
-    if (eventType === "MEETING_BOOKED") {
+    if (to === "MEETING_SCHEDULED") {
+      // Booked, or replaced by a reschedule whose previous UID matched above.
       if (from !== "MEETING_SCHEDULED") {
         await client.sql`
           UPDATE demo_requests
@@ -394,16 +399,7 @@ export async function applyCalendarEvent(
           WHERE id = ${leadId}
         `;
       }
-    } else if (eventType === "MEETING_RESCHEDULED" && priorBooking !== bookingUid) {
-      // A Cal.com reschedule may replace the UID. Only update it when the
-      // signed provider payload linked its previous UID to our locked row.
-      // An already-applied replay retains the new UID and deduplicates above.
-      await client.sql`
-        UPDATE demo_requests
-        SET calendar_event_id = ${bookingUid}, updated_at = NOW()
-        WHERE id = ${leadId}
-      `;
-    } else if (eventType === "MEETING_CANCELLED" && from !== "NURTURE") {
+    } else if (from !== "NURTURE") {
       await client.sql`
         UPDATE demo_requests
         SET lead_status = 'NURTURE', updated_at = NOW()
@@ -411,7 +407,7 @@ export async function applyCalendarEvent(
       `;
     }
 
-    if (to !== null && to !== from) {
+    if (to !== from) {
       await client.sql`
         INSERT INTO lead_events
           (lead_id, event_type, from_status, to_status, actor_type,

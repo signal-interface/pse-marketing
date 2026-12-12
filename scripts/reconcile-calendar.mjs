@@ -1,18 +1,52 @@
 // scripts/reconcile-calendar.mjs
 //
-// Read-only. Lists Cal.com bookings that never reached the delivery ledger,
-// which can only happen if the database was unreachable when Cal.com called.
+// Read-only. Compares Cal.com's bookings with the delivery ledger. A gap can
+// only appear if the database was unreachable when Cal.com called.
 //
-// Usage (booking UIDs copied from Cal.com, one per line):
-//   POSTGRES_URL_NON_POOLING=... node scripts/reconcile-calendar.mjs < uids.txt
+// Input, one booking per line: "<booking uid> active" or "<booking uid> cancelled".
+// Cal.com lists the original of a rescheduled booking as cancelled; enter it so.
+//
+//   POSTGRES_URL_NON_POOLING=... node scripts/reconcile-calendar.mjs < bookings.txt
 
 import { pathToFileURL } from "node:url";
 
-/** UIDs from `text` with no delivery in any state. Deliveries of every state count. */
-export function missingBookings(text, deliveries) {
-  const known = new Set(deliveries.map((d) => d.delivery_key.split(":")[1]));
-  return [...new Set(text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean))]
-    .filter((uid) => !known.has(uid));
+export const LEDGER_QUERY = `
+  SELECT trigger_event, booking_uid, previous_booking_uid, state, reason
+  FROM calendar_webhook_deliveries ORDER BY id`;
+
+/** Every difference between Cal.com's bookings and what was recorded or applied. */
+export function reconcile(text, ledger) {
+  const lines = [...new Set(text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean))];
+  if (lines.length === 0) throw new Error("No bookings supplied.");
+  const booked = new Set();
+  const ended = new Set();
+  const cancelled = new Set();
+  for (const d of ledger) {
+    if (d.trigger_event === "BOOKING_CANCELLED") {
+      cancelled.add(d.booking_uid);
+      ended.add(d.booking_uid);
+    } else {
+      booked.add(d.booking_uid);
+      if (d.previous_booking_uid) ended.add(d.previous_booking_uid);
+    }
+  }
+  const problems = [];
+  for (const line of lines) {
+    const match = /^(\S+)\s+(active|cancelled)$/.exec(line);
+    if (!match) throw new Error(`Expected "<uid> active" or "<uid> cancelled", got: ${line}`);
+    const [, uid, status] = match;
+    if (!booked.has(uid)) problems.push(`MISSING ${uid}: booking never recorded`);
+    if (status === "cancelled" && !ended.has(uid)) problems.push(`MISSING ${uid}: cancellation never recorded`);
+    if (status === "active" && ended.has(uid)) {
+      problems.push(`CONFLICT ${uid}: active in Cal.com, ${cancelled.has(uid) ? "cancelled" : "rescheduled"} here`);
+    }
+  }
+  for (const d of ledger) {
+    if (d.state !== "APPLIED") {
+      problems.push(`OPEN ${d.booking_uid}: ${d.trigger_event} is ${d.state} (${d.reason ?? "interrupted"})`);
+    }
+  }
+  return problems;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -24,11 +58,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const client = createClient({ connectionString });
   await client.connect();
   try {
-    const { rows } = await client.query("SELECT delivery_key, state FROM calendar_webhook_deliveries");
-    const missing = missingBookings(input, rows);
-    for (const uid of missing) console.log(`MISSING ${uid}`);
-    console.log(`${missing.length} missing; ledger holds ${rows.length} deliveries.`);
-    process.exitCode = missing.length ? 1 : 0;
+    const { rows } = await client.query(LEDGER_QUERY);
+    const problems = reconcile(input, rows);
+    for (const line of problems) console.log(line);
+    console.log(`${problems.length} difference(s); ledger holds ${rows.length} deliveries.`);
+    process.exitCode = problems.length ? 1 : 0;
   } finally {
     await client.end();
   }

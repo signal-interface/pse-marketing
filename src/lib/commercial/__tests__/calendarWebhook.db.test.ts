@@ -45,7 +45,7 @@ vi.mock("@vercel/postgres", () => {
 
 import { POST } from "@/app/api/webhooks/calendar/route";
 import { GET as runReplay } from "@/app/api/cron/calendar-replay/route";
-import { missingBookings } from "../../../../scripts/reconcile-calendar.mjs";
+import { LEDGER_QUERY, reconcile } from "../../../../scripts/reconcile-calendar.mjs";
 import { buildSchedulingUrl } from "@/lib/commercial/scheduling";
 
 const DISCOVERY = "https://cal.com/pse/pse-discovery-call";
@@ -382,15 +382,80 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
     const logged = vi.mocked(console.error).mock.calls.flat().map(String).join(" ");
     expect(logged).toContain("UNCAPTURED BOOKING_CREATED LOST");
     expect(logged).not.toContain("down@t.co");
-    const { rows } = await h.pool.query("SELECT delivery_key, state FROM calendar_webhook_deliveries");
-    expect(missingBookings("LOST", rows)).toEqual(["LOST"]);
+    expect(reconcile("LOST active", await ledger())).toEqual(["MISSING LOST: booking never recorded"]);
   });
 
-  it("finds exactly the bookings absent from the full ledger", async () => {
+  const ledger = async () => (await h.pool.query(LEDGER_QUERY)).rows;
+
+  it("finds lost bookings, cancellations and reschedules, and nothing else", async () => {
     const id = await addLead("led@t.co");
     await created(id, "led@t.co", "A");
     await moved("A", "B");
-    const { rows } = await h.pool.query("SELECT delivery_key, state FROM calendar_webhook_deliveries");
-    expect(missingBookings("A\nB\n\n C \nC\n", rows)).toEqual(["C"]);
+    // Cal.com lists a rescheduled original as cancelled.
+    expect(reconcile("A cancelled\nB active\n\n", await ledger())).toEqual([]);
+    expect(reconcile("A cancelled\nB cancelled", await ledger()))
+      .toEqual(["MISSING B: cancellation never recorded"]);
+    expect(reconcile("B cancelled\nC active", await ledger())).toEqual([
+      "MISSING B: cancellation never recorded", "MISSING C: booking never recorded",
+    ]);
+    await cancelled("B");
+    expect(reconcile("A cancelled\nB cancelled", await ledger())).toEqual([]);
+    expect(reconcile("B active", await ledger())).toEqual(["CONFLICT B: active in Cal.com, cancelled here"]);
   });
+
+  it("reports recorded deliveries that were never applied", async () => {
+    await cancelled("Q");
+    expect(reconcile("Q cancelled", await ledger())).toEqual([
+      "MISSING Q: booking never recorded", "OPEN Q: BOOKING_CANCELLED is PENDING (no_matching_booking)",
+    ]);
+  });
+
+  it("rejects malformed reconciliation input instead of reporting a clean result", () => {
+    for (const bad of ["", "A", "A maybe", "A active extra"]) expect(() => reconcile(bad, [])).toThrow();
+  });
+
+  it.each([["cancel first", true], ["move first", false]])(
+    "keeps a live replacement scheduled when the original slot is also cancelled: %s",
+    async (_name, cancelFirst) => {
+      const id = await addLead("rep@t.co");
+      await created(id, "rep@t.co", "A");
+      if (cancelFirst) await cancelled("A");
+      await moved("A", "B");
+      if (!cancelFirst) await cancelled("A");
+      expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "B" });
+      await cancelled("B");
+      expect(await lead(id)).toEqual({ status: "NURTURE", uid: "B" });
+    });
+
+  it("does not reopen a nurtured lead for a meeting time that already passed", async () => {
+    const id = await addLead("gone@t.co");
+    await created(id, "gone@t.co", "A");
+    await cancelled("A");
+    expect(await moved("A", "B", "2020-01-01T00:00:00Z")).toMatchObject({ handled: false });
+    expect(await lead(id)).toEqual({ status: "NURTURE", uid: "A" });
+  });
+
+  // Every arrival order of longer histories, against the state Cal.com ends in.
+  const permutations = <T,>(xs: T[]): T[][] => xs.length < 2 ? [xs]
+    : xs.flatMap((x, i) => permutations([...xs.slice(0, i), ...xs.slice(i + 1)]).map((rest) => [x, ...rest]));
+  it.each([
+    ["two reschedules, then cancelled", ["+A", "A>B", "B>C", "-C"], "NURTURE", "C"],
+    ["two reschedules, original also cancelled", ["+A", "A>B", "-A", "B>C"], "MEETING_SCHEDULED", "C"],
+    ["cancelled, then booked again", ["+A", "-A", "+D"], "MEETING_SCHEDULED", "D"],
+    ["rescheduled, cancelled, then booked again", ["+A", "A>B", "-B", "+D"], "MEETING_SCHEDULED", "D"],
+  ])("converges in every order: %s", async (_name, history, status, uid) => {
+    const wrong: string[] = [];
+    for (const order of permutations(history)) {
+      await h.pool.query("TRUNCATE demo_requests RESTART IDENTITY CASCADE");
+      const id = await addLead("perm@t.co");
+      for (const step of order) {
+        if (step[0] === "+") await created(id, "perm@t.co", step[1]);
+        else if (step[0] === "-") await cancelled(step[1]);
+        else await moved(step[0], step[2]);
+      }
+      const got = await lead(id);
+      if (got.status !== status || got.uid !== uid) wrong.push(`${order.join(" ")} => ${got.status} ${got.uid}`);
+    }
+    expect(wrong).toEqual([]);
+  }, 60_000);
 });
