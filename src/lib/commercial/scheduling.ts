@@ -15,6 +15,7 @@
 //   signed ref), not an authorization credential.
 
 import crypto from "node:crypto";
+import { isDiscoveryMode } from "@/lib/bookingMode";
 import { signLeadRef, verifyLeadRef } from "./links";
 import { sql } from "@vercel/postgres";
 
@@ -22,8 +23,24 @@ import { sql } from "@vercel/postgres";
 // Scheduling URL
 // ---------------------------------------------------------------------------
 
+/** The event on offer. In discovery mode it is never the demo event. */
+function activeBookingBase(): string | undefined {
+  if (!isDiscoveryMode()) return process.env.CALCOM_EVENT_URL;
+  try {
+    const url = new URL(process.env.CALCOM_DISCOVERY_EVENT_URL ?? "");
+    const path = url.pathname.replace(/\/$/, "");
+    const demo = process.env.CALCOM_EVENT_URL ? new URL(process.env.CALCOM_EVENT_URL) : null;
+    if (url.origin !== "https://cal.com" || url.username || url.password ||
+        url.search || url.hash || !/^\/[a-z0-9-]+\/[a-z0-9-]+$/i.test(path) ||
+        path === demo?.pathname.replace(/\/$/, "")) return undefined;
+    return url.href;
+  } catch {
+    return undefined;
+  }
+}
+
 export function schedulingConfigured(): boolean {
-  return Boolean(process.env.CALCOM_EVENT_URL);
+  return Boolean(activeBookingBase());
 }
 
 /**
@@ -37,7 +54,7 @@ export function buildSchedulingUrl(lead: {
   firstName?: string | null;
   lastName?: string | null;
 }): string | null {
-  const base = process.env.CALCOM_EVENT_URL;
+  const base = activeBookingBase();
   if (!base) return null;
 
   const url = new URL(base);

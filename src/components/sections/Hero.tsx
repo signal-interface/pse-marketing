@@ -1,7 +1,8 @@
+import { bookingCta } from "@/lib/bookingMode";
 import { ArrowRight } from "lucide-react";
 import DashboardPreview from "./DashboardPreview";
 
-export default function Hero() {
+export default function Hero({ bookingLabel = bookingCta() }: { bookingLabel?: string } = {}) {
   return (
     <section className="pt-[140px] pb-20 px-8 bg-gradient-to-b from-ice to-white relative overflow-hidden">
       {/* Subtle background gradients */}
@@ -49,7 +50,7 @@ export default function Hero() {
                 href="#demo"
                 className="inline-flex items-center gap-2 bg-navy text-white px-6 py-3 rounded-md text-sm font-semibold hover:bg-navy-dark hover:-translate-y-px hover:shadow-md transition-all"
               >
-                Request a Demo
+                {bookingLabel}
                 <ArrowRight size={16} strokeWidth={2} aria-hidden="true" />
               </a>
               <a

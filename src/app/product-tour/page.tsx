@@ -1,3 +1,4 @@
+import { bookingCta } from "@/lib/bookingMode";
 import type { Metadata } from "next";
 import Image from "next/image";
 import Link from "next/link";
@@ -76,7 +77,7 @@ export default function ProductTourPage() {
                 href="/#demo"
                 className="inline-flex items-center gap-2 rounded-md bg-navy px-6 py-3 text-sm font-semibold text-white transition-all hover:-translate-y-px hover:bg-navy-dark hover:shadow-md"
               >
-                Request a Demo
+                {bookingCta()}
                 <ArrowRight size={16} aria-hidden="true" />
               </Link>
               <Link
@@ -144,7 +145,7 @@ export default function ProductTourPage() {
               href="/#demo"
               className="inline-flex items-center gap-2 rounded-md bg-white px-6 py-3 text-sm font-semibold text-navy transition-all hover:-translate-y-px hover:shadow-md"
             >
-              Request a Demo
+              {bookingCta()}
               <ArrowRight size={16} aria-hidden="true" />
             </Link>
           </div>

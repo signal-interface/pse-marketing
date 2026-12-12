@@ -153,6 +153,7 @@ interface JourneyEmailData {
   videoUrl?: string;
   /** Optional direct booking link, generated only when Cal.com is configured. */
   schedulingUrl?: string | null;
+  discoveryOnly?: boolean;
 }
 
 export function journeyEmailHtml(data: JourneyEmailData): string {
@@ -162,7 +163,7 @@ export function journeyEmailHtml(data: JourneyEmailData): string {
         <div style="text-align: center; margin: 24px 0;">
           <a href="${escapeHtml(data.schedulingUrl)}"
              style="display: inline-block; background: #0b1d3a; color: #ffffff; font-size: 15px; font-weight: 600; padding: 14px 28px; border-radius: 8px; text-decoration: none;">
-            Schedule your PSE demonstration
+            ${data.discoveryOnly ? "Book a 15-minute PSE discovery call" : "Schedule your PSE demonstration"}
           </a>
         </div>`
     : "";
@@ -207,7 +208,9 @@ export function journeyEmailHtml(data: JourneyEmailData): string {
           <p style="color: #6b7280; font-size: 13px; margin: 0 0 6px; text-transform: uppercase; letter-spacing: 0.5px;">What happens next</p>
           <p style="color: #1c1c2e; font-size: 15px; margin: 0; line-height: 1.7;">
             ${data.schedulingUrl
-              ? "You can schedule your PSE demonstration now. We may also send a short pre-call questionnaire to help choose which existing synthetic-data workflow to show. The questionnaire is not required to book."
+              ? data.discoveryOnly
+                ? "Tell us how your team reviews payroll today and what you would like to improve. This is a discovery call, not a product demo. No payroll or employee records are needed."
+                : "You can schedule your PSE demonstration now. We may also send a short pre-call questionnaire to help choose which existing synthetic-data workflow to show. The questionnaire is not required to book."
               : "We&rsquo;ve received your request. A member of our team will follow up with scheduling details. Any discovery questionnaire is optional and does not require payroll or employee-level data."}
           </p>
         </div>

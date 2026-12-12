@@ -1,3 +1,4 @@
+import { bookingCta, isDiscoveryMode } from "@/lib/bookingMode";
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import Navbar from '@/components/layout/Navbar';
@@ -198,9 +199,11 @@ export default function ServicesPage() {
         {/* CTA */}
         <section className="svc-cta">
           <div className="svc-cta__inner">
-            <h2>See all six service areas in a single walkthrough.</h2>
-            <p>30-minute personalized demo. We&apos;ll map PSE&apos;s services to your specific payroll structure.</p>
-            <Link href="/#demo" className="svc-btn-primary">Request a Demo</Link>
+            <h2>{isDiscoveryMode() ? "Talk through your payroll review process." : "See all six service areas in a single walkthrough."}</h2>
+            <p>{isDiscoveryMode()
+              ? "15-minute discovery call. Tell us how your payroll is structured and what you want to improve."
+              : "30-minute personalized demo. We'll map PSE's services to your specific payroll structure."}</p>
+            <Link href="/#demo" className="svc-btn-primary">{bookingCta()}</Link>
           </div>
         </section>
 
