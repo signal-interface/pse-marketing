@@ -7,8 +7,8 @@ identifiers and times, never attendee data.
 | State | Meaning | Action |
 |---|---|---|
 | `APPLIED` | Reflected in `demo_requests` and `lead_events` | None |
-| `PENDING` | Waiting for an earlier delivery, or interrupted | Replays automatically when the next delivery arrives |
-| `REVIEW` | Not attributable (`unattributed`) or not permitted (`invalid_transition`) | Operator decides |
+| `PENDING` | Waiting for an earlier delivery, or interrupted | Replays on the next delivery and hourly (`/api/cron/calendar-replay`) |
+| `REVIEW` | Not attributable (`unattributed`) not permitted (`invalid_transition`), or held behind another booking until its time passed (`start_time_passed`) | Operator decides |
 
 ## Daily check while bookings are open
 
@@ -30,7 +30,19 @@ If Cal.com offers redelivery for the failed call, use it; repeated deliveries
 are safe. Otherwise handle the meeting from Cal.com. Never edit `lead_status`
 by hand.
 
+The hourly replay logs a `calendar-replay` warning with the open counts.
+
 ## Release order
+
+1. Apply migration 007.
+2. Set `CALCOM_WEBHOOK_SECRET` (same value as in Cal.com), `LINK_SIGNING_SECRET`
+   and `CRON_SECRET`.
+3. Build with `PSE_BOOKING_MODE` unset and confirm a signed Cal.com delivery
+   is accepted. Until then the endpoint answers 401 and bookings are not tracked.
+4. Only then build with `PSE_BOOKING_MODE=discovery`.
+
+A separate webhook-only receiver needs `scripts/sql/calendar-receiver-grants.sql`.
+The Marketing application connects as the table owner and does not.
 
 Apply migration 007 before a build containing this handler receives webhooks.
 Changing `PSE_BOOKING_MODE` requires a new build, not only a settings change.

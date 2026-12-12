@@ -142,7 +142,7 @@ describe("applyCalendarEvent atomicity and recovery", () => {
     state.duplicateCalendarEvent = true;
     expect(await applyCalendarEvent(1, "MEETING_BOOKED", "bk_123", "bk_123", ctx))
       .toEqual({ ok: true, duplicate: true });
-    expect(statements()).toContain("ROLLBACK");
+    expect(statements().some(x => x.includes("UPDATE demo_requests"))).toBe(false);
     expect(statements().some(x => x.includes("UPDATE demo_requests"))).toBe(false);
   });
 
@@ -159,8 +159,7 @@ describe("applyCalendarEvent atomicity and recovery", () => {
     state.duplicateCalendarEvent = true;
     expect(await applyCalendarEvent(1, "MEETING_BOOKED", "bk_123", "bk_123", ctx))
       .toEqual({ ok: true, duplicate: true });
-    expect(statements()).toContain("ROLLBACK");
-    expect(statements()).not.toContain("COMMIT");
+    expect(statements().some(x => x.includes("UPDATE demo_requests"))).toBe(false);
   });
 
   it("preserves the active meeting when a different CREATED booking arrives", async () => {
@@ -177,7 +176,7 @@ describe("applyCalendarEvent atomicity and recovery", () => {
     state.duplicateCalendarEvent = true;
     expect(await applyCalendarEvent(1, "MEETING_BOOKED", "bk_current", "bk_current", ctx))
       .toEqual({ ok: true, duplicate: true });
-    expect(statements()).toContain("ROLLBACK");
+    expect(statements().some(x => x.includes("UPDATE demo_requests"))).toBe(false);
   });
 
   it("rejects cancellation for an older booking without regressing the current meeting", async () => {
@@ -217,7 +216,7 @@ describe("applyCalendarEvent atomicity and recovery", () => {
       1, "MEETING_RESCHEDULED", "bk_new", "bk_new:2026-08-02T15:00:00Z",
       ctx, "bk_old"
     )).toEqual({ ok: true, duplicate: true });
-    expect(statements()).toContain("ROLLBACK");
+    expect(statements().some(x => x.includes("UPDATE demo_requests"))).toBe(false);
     expect(statements().some(s => s.includes("UPDATE demo_requests"))).toBe(false);
   });
 

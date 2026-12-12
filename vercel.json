@@ -1,4 +1,5 @@
 {
+  "crons": [{ "path": "/api/cron/calendar-replay", "schedule": "17 * * * *" }],
   "headers": [
     {
       "source": "/(.*)",

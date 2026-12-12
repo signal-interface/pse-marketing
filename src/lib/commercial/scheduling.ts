@@ -260,6 +260,7 @@ interface Delivery {
   end_time: string | null;
   lead_id: number | null;
   state: "PENDING" | "APPLIED" | "REVIEW";
+  reason: string | null;
 }
 
 export type DeliveryResult = "applied" | "duplicate" | "pending" | "review";
@@ -310,7 +311,8 @@ async function applyDelivery(d: Delivery, requestId: string): Promise<DeliveryRe
         endTime: d.end_time ?? undefined,
       },
     },
-    d.previous_booking_uid ?? undefined
+    d.previous_booking_uid ?? undefined,
+    d.id
   );
   if (!applied.ok) {
     // A mismatch can resolve itself when an earlier event arrives. A forbidden
@@ -323,47 +325,54 @@ async function applyDelivery(d: Delivery, requestId: string): Promise<DeliveryRe
     `;
     return state === "PENDING" ? "pending" : "review";
   }
-  await sql`
-    UPDATE calendar_webhook_deliveries
-    SET state = 'APPLIED', reason = NULL, lead_id = ${leadId}, updated_at = NOW()
-    WHERE id = ${d.id} AND state <> 'APPLIED'
-  `;
   return applied.duplicate ? "duplicate" : "applied";
 }
 
 /**
  * Applies PENDING deliveries whose booking a lead now holds, plus any whose
- * processing was interrupted. A held new booking is applied only while its
- * lead has no active meeting and its start time is still ahead.
+ * processing was interrupted (no reason recorded). A booking held behind
+ * another one is applied only once its lead has no active meeting, and goes to
+ * the operator instead if its start time has passed by then.
  */
 async function replayPending(requestId: string): Promise<void> {
   for (let pass = 0; pass < 20; pass++) {
-    const { rows } = await sql`
-      SELECT d.id, d.trigger_event, d.delivery_key, d.booking_uid,
-             d.previous_booking_uid, d.start_time, d.end_time, d.lead_id, d.state
-      FROM calendar_webhook_deliveries d
-      WHERE d.state = 'PENDING' AND (
-        (d.trigger_event <> 'BOOKING_CREATED' AND EXISTS (
-          SELECT 1 FROM demo_requests l
-          WHERE l.calendar_event_id IN (d.booking_uid, d.previous_booking_uid)))
-        OR (d.trigger_event = 'BOOKING_CREATED' AND d.reason IS NULL
-            AND d.updated_at < NOW() - INTERVAL '1 minute')
-        OR (d.trigger_event = 'BOOKING_CREATED' AND d.reason IS NOT NULL AND EXISTS (
-          SELECT 1 FROM demo_requests l
-          WHERE l.id = d.lead_id AND l.lead_status <> 'MEETING_SCHEDULED'))
-      )
-      ORDER BY d.id LIMIT 50
-    `;
     let progressed = false;
-    for (const d of rows as unknown as Delivery[]) {
-      if (d.trigger_event === "BOOKING_CREATED" &&
-          !(Date.parse(d.start_time ?? "") > Date.now())) continue;
-      try {
-        const result = await applyDelivery(d, requestId);
-        if (result === "applied" || result === "duplicate") progressed = true;
-      } catch (error) {
-        // One failing delivery must not block the others; it stays PENDING.
-        console.error(`[calendar-webhook:${requestId}] replay of delivery ${d.id} failed:`, error);
+    // Page by id so rows that stay open never block later ones.
+    for (let lastId = 0; ; ) {
+      const { rows } = await sql`
+        SELECT d.id, d.trigger_event, d.delivery_key, d.booking_uid,
+               d.previous_booking_uid, d.start_time, d.end_time, d.lead_id, d.state, d.reason
+        FROM calendar_webhook_deliveries d
+        WHERE d.state = 'PENDING' AND d.id > ${lastId} AND (
+          (d.reason IS NULL AND d.updated_at < NOW() - INTERVAL '1 minute')
+          OR (d.trigger_event <> 'BOOKING_CREATED' AND EXISTS (
+            SELECT 1 FROM demo_requests l
+            WHERE l.calendar_event_id IN (d.booking_uid, d.previous_booking_uid)))
+          OR (d.trigger_event = 'BOOKING_CREATED' AND d.reason IS NOT NULL AND EXISTS (
+            SELECT 1 FROM demo_requests l
+            WHERE l.id = d.lead_id AND l.lead_status <> 'MEETING_SCHEDULED'))
+        )
+        ORDER BY d.id LIMIT 50
+      `;
+      if (rows.length === 0) break;
+      for (const d of rows as unknown as Delivery[]) {
+        lastId = Number(d.id);
+        try {
+          if (d.trigger_event === "BOOKING_CREATED" && d.reason !== null &&
+              !(Date.parse(d.start_time ?? "") > Date.now())) {
+            await sql`
+              UPDATE calendar_webhook_deliveries
+              SET state = 'REVIEW', reason = 'start_time_passed', updated_at = NOW()
+              WHERE id = ${d.id} AND state = 'PENDING'
+            `;
+            continue;
+          }
+          const result = await applyDelivery(d, requestId);
+          if (result === "applied" || result === "duplicate") progressed = true;
+        } catch (error) {
+          // One failing delivery must not block the others; it stays PENDING.
+          console.error(`[calendar-webhook:${requestId}] replay of delivery ${d.id} failed:`, error);
+        }
       }
     }
     if (!progressed) return;
@@ -391,7 +400,7 @@ export async function processCalendarDelivery(
        ${event.startTime ?? null}, ${event.endTime ?? null}, ${leadId}, ${state}, ${reason})
     ON CONFLICT (delivery_key) DO UPDATE SET updated_at = NOW()
     RETURNING id, trigger_event, delivery_key, booking_uid, previous_booking_uid,
-              start_time, end_time, lead_id, state
+              start_time, end_time, lead_id, state, reason
   `);
   const delivery = rows[0] as unknown as Delivery;
   if (delivery.state === "APPLIED") return "duplicate";
@@ -405,4 +414,17 @@ export async function processCalendarDelivery(
     console.error(`[calendar-webhook:${requestId}] replay failed:`, error);
   }
   return result;
+}
+
+/** Scheduled replay. Returns what is still open, for monitoring. */
+export async function replayCalendarDeliveries(
+  requestId: string
+): Promise<{ pending: number; review: number }> {
+  await withRetry(() => replayPending(requestId));
+  const { rows } = await sql`
+    SELECT state, COUNT(id)::int AS n FROM calendar_webhook_deliveries
+    WHERE state <> 'APPLIED' GROUP BY state
+  `;
+  const count = (state: string) => (rows.find((r) => r.state === state)?.n as number) ?? 0;
+  return { pending: count("PENDING"), review: count("REVIEW") };
 }

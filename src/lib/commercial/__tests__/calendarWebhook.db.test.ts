@@ -12,7 +12,8 @@ const url = process.env.TEST_DATABASE_URL;
 if (process.env.CI && !url) throw new Error("TEST_DATABASE_URL is required in CI");
 
 const h = vi.hoisted(() => ({
-  pool: null as unknown as import("pg").Pool,
+  pool: null as unknown as import("pg").Pool, // owner: fixtures and assertions
+  app: null as unknown as import("pg").Pool, // restricted role: the code under test
   failOnce: [] as string[],
 }));
 
@@ -28,10 +29,10 @@ vi.mock("@vercel/postgres", () => {
     return q().query(text, v);
   };
   return {
-    sql: tag(() => h.pool as unknown as Q),
+    sql: tag(() => h.app as unknown as Q),
     db: {
       connect: async () => {
-        const c = await h.pool.connect();
+        const c = await h.app.connect();
         return {
           sql: tag(() => c as unknown as Q),
           query: c.query.bind(c),
@@ -43,6 +44,7 @@ vi.mock("@vercel/postgres", () => {
 });
 
 import { POST } from "@/app/api/webhooks/calendar/route";
+import { GET as runReplay } from "@/app/api/cron/calendar-replay/route";
 import { buildSchedulingUrl } from "@/lib/commercial/scheduling";
 
 const DISCOVERY = "https://cal.com/pse/pse-discovery-call";
@@ -111,8 +113,15 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
     for (const file of readdirSync(dir).filter((f) => f.endsWith(".sql")).sort()) {
       await h.pool.query(readFileSync(path.join(dir, file), "utf8"));
     }
+    await h.pool.query(`DO $$ BEGIN CREATE ROLE calendar_receiver_test LOGIN NOINHERIT;
+      EXCEPTION WHEN duplicate_object THEN NULL; END $$`);
+    await h.pool.query(
+      readFileSync(path.resolve(process.cwd(), "scripts/sql/calendar-receiver-grants.sql"), "utf8")
+        .replaceAll(':"receiver_role"', "calendar_receiver_test"));
+    target.username = "calendar_receiver_test";
+    h.app = new Pool({ connectionString: target.href, max: 12 });
   });
-  afterAll(async () => { await h.pool?.end(); });
+  afterAll(async () => { await h.app?.end(); await h.pool?.end(); });
   beforeEach(async () => {
     h.failOnce = [];
     vi.stubEnv("CALCOM_WEBHOOK_SECRET", "hook-test");
@@ -282,5 +291,68 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
     const { rows } = await h.pool.query("SELECT * FROM calendar_webhook_deliveries");
     expect(JSON.stringify(rows)).not.toContain("secret-person");
     expect(JSON.stringify(rows)).not.toContain(refFor(id, "secret-person@t.co"));
+  });
+
+  const cron = (auth?: string) => runReplay(new NextRequest("http://localhost/api/cron/calendar-replay", {
+    headers: auth ? { authorization: auth } : {},
+  }));
+
+  it("recovers an interrupted booking on schedule when no further delivery ever arrives", async () => {
+    vi.stubEnv("CRON_SECRET", "cron-test");
+    const id = await addLead("z@t.co");
+    h.failOnce = Array(3).fill("UPDATE demo_requests");
+    expect((await created(id, "z@t.co", "A")).status).toBe(500);
+    await h.pool.query(
+      "UPDATE calendar_webhook_deliveries SET updated_at = NOW() - INTERVAL '5 minutes', start_time = '2020-01-01T00:00:00Z'");
+    const res = await cron("Bearer cron-test");
+    expect(await res.json()).toEqual({ ok: true, pending: 0, review: 0 });
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "A" });
+  });
+
+  it("refuses the scheduled replay without its secret", async () => {
+    vi.stubEnv("CRON_SECRET", "");
+    for (const auth of [undefined, "Bearer ", "Bearer undefined"]) expect((await cron(auth)).status).toBe(401);
+    vi.stubEnv("CRON_SECRET", "cron-test");
+    for (const auth of [undefined, "cron-test", "Bearer wrong"]) expect((await cron(auth)).status).toBe(401);
+  });
+
+  it("commits the lead change and its delivery record together", async () => {
+    const id = await addLead("w@t.co");
+    await created(id, "w@t.co", "A");
+    h.failOnce = Array(3).fill("UPDATE calendar_webhook_deliveries");
+    expect((await moved("A", "B")).status).toBe(500);
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "A" });
+    await moved("B", "C");
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "C" });
+    expect((await deliveries()).every((d) => d.endsWith("APPLIED"))).toBe(true);
+  });
+
+  it("reaches newer work past many stuck or expired rows", async () => {
+    vi.stubEnv("CRON_SECRET", "cron-test");
+    const old = await addLead("old@t.co");
+    await h.pool.query(`
+      INSERT INTO calendar_webhook_deliveries
+        (delivery_key, trigger_event, booking_uid, start_time, lead_id, reason)
+      SELECT 'BOOKING_CREATED:old' || n, 'BOOKING_CREATED', 'old' || n, '2020-01-01T00:00:00Z', $1, 'booking_mismatch'
+      FROM generate_series(1, 120) n`, [old]);
+    const id = await addLead("new@t.co");
+    await h.pool.query(`
+      INSERT INTO calendar_webhook_deliveries
+        (delivery_key, trigger_event, booking_uid, start_time, lead_id, updated_at)
+      VALUES ('BOOKING_CREATED:N', 'BOOKING_CREATED', 'N', $2, $1, NOW() - INTERVAL '5 minutes')`, [id, FUTURE]);
+    expect(await (await cron("Bearer cron-test")).json()).toEqual({ ok: true, pending: 0, review: 120 });
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "N" });
+    expect(await lead(old)).toEqual({ status: "NEW", uid: null });
+  });
+
+  it("gives the receiver role nothing beyond the webhook's needs", async () => {
+    for (const q of [
+      "INSERT INTO demo_requests (name, email) VALUES ('a', 'b')", "DELETE FROM demo_requests",
+      "UPDATE demo_requests SET email = 'z'", "SELECT name FROM demo_requests",
+      "SELECT metadata FROM lead_events", "UPDATE lead_events SET source = 'z'", "DELETE FROM lead_events",
+      "DELETE FROM calendar_webhook_deliveries", "UPDATE calendar_webhook_deliveries SET booking_uid = 'z'",
+      "SELECT * FROM discovery_questionnaire_tokens", "CREATE TABLE z (a int)",
+      "ALTER TABLE demo_requests ADD z int",
+    ]) await expect(h.app.query(q), q).rejects.toThrow(/permission denied|must be owner/);
   });
 });

@@ -285,9 +285,19 @@ export async function applyCalendarEvent(
   bookingUid: string,
   externalId: string,
   ctx: EventContext,
-  previousBookingUid?: string
+  previousBookingUid?: string,
+  /** calendar_webhook_deliveries row settled in the same transaction. */
+  deliveryId?: number
 ): Promise<CalendarApplyResult> {
   const client = await db.connect();
+  const settleDelivery = async () => {
+    if (deliveryId === undefined) return;
+    await client.sql`
+      UPDATE calendar_webhook_deliveries
+      SET state = 'APPLIED', reason = NULL, lead_id = ${leadId}, updated_at = NOW()
+      WHERE id = ${deliveryId} AND state <> 'APPLIED'
+    `;
+  };
   try {
     await client.sql`BEGIN`;
     // Serialize each webhook against the current lead, so conflicting events
@@ -309,7 +319,8 @@ export async function applyCalendarEvent(
       WHERE event_type = ${eventType} AND external_id = ${externalId} LIMIT 1
     `;
     if (recorded.length > 0) {
-      await client.sql`ROLLBACK`;
+      await settleDelivery();
+      await client.sql`COMMIT`;
       return { ok: true, duplicate: true };
     }
     // This single-booking lead model must not silently replace an already
@@ -348,7 +359,8 @@ export async function applyCalendarEvent(
       DO NOTHING RETURNING id
     `;
     if (inserted.length === 0) {
-      await client.sql`ROLLBACK`;
+      await settleDelivery();
+      await client.sql`COMMIT`;
       return { ok: true, duplicate: true };
     }
 
@@ -406,6 +418,7 @@ export async function applyCalendarEvent(
       `;
     }
 
+    await settleDelivery();
     await client.sql`COMMIT`;
     return { ok: true, duplicate: false };
   } catch (err) {
