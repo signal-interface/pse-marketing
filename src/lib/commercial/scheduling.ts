@@ -16,7 +16,7 @@
 
 import crypto from "node:crypto";
 import { signLeadRef, verifyLeadRef } from "./links";
-import { applyCalendarEvent } from "./lifecycle";
+import { settleLeadBookings, type SettleResult } from "./lifecycle";
 import { sql } from "@vercel/postgres";
 
 // ---------------------------------------------------------------------------
@@ -215,13 +215,15 @@ function attributionClaim(event: CalcomBookingEvent): { refLeadId: number | null
 
 /**
  * Cal.com sends no booking metadata on cancellation and does not carry it over
- * on reschedule. The booking UID stored at creation is exact; email could pick
- * a different lead for a returning prospect.
+ * on reschedule. Booking UIDs are exact, so use the lead that holds or ever
+ * held one; email could pick a different lead for a returning prospect.
  */
 async function findLeadByBooking(uid: string, previousUid: string | null): Promise<number | null> {
   const { rows } = await sql`
-    SELECT id FROM demo_requests
-    WHERE calendar_event_id = ${uid} OR calendar_event_id = ${previousUid ?? uid}
+    SELECT id FROM demo_requests WHERE calendar_event_id IN (${uid}, ${previousUid})
+    UNION
+    SELECT lead_id FROM calendar_webhook_deliveries
+    WHERE lead_id IS NOT NULL AND booking_uid IN (${uid}, ${previousUid})
     LIMIT 2
   `;
   return rows.length === 1 ? (rows[0].id as number) : null;
@@ -230,31 +232,15 @@ async function findLeadByBooking(uid: string, previousUid: string | null): Promi
 // ---------------------------------------------------------------------------
 // Durable delivery processing
 //
-// Cal.com guarantees neither order nor redelivery. Every verified delivery is
-// recorded first, then applied. One that cannot be applied yet stays PENDING
-// and is replayed as soon as a later delivery makes its booking known.
+// Every verified delivery is recorded first. Its lead is then settled from the
+// complete booking history (lifecycle.ts). A delivery about a booking not yet
+// known stays PENDING until a later delivery links it.
 // ---------------------------------------------------------------------------
-
-interface Delivery {
-  id: number;
-  trigger_event: CalcomTrigger;
-  delivery_key: string;
-  booking_uid: string;
-  previous_booking_uid: string | null;
-  start_time: string | null;
-  end_time: string | null;
-  lead_id: number | null;
-  state: "PENDING" | "APPLIED" | "REVIEW";
-  reason: string | null;
-}
 
 export type DeliveryResult = "applied" | "duplicate" | "pending" | "review";
 
-const EVENT_TYPES = {
-  BOOKING_CREATED: "MEETING_BOOKED",
-  BOOKING_RESCHEDULED: "MEETING_RESCHEDULED",
-  BOOKING_CANCELLED: "MEETING_CANCELLED",
-} as const;
+const context = (requestId: string) =>
+  ({ actorType: "CALENDAR_PROVIDER", source: "api/webhooks/calendar", requestId }) as const;
 
 /** Cal.com may not redeliver, so absorb brief connection failures here. */
 async function withRetry<T>(work: () => Promise<T>, attempts = 3): Promise<T> {
@@ -268,92 +254,38 @@ async function withRetry<T>(work: () => Promise<T>, attempts = 3): Promise<T> {
   }
 }
 
-async function applyDelivery(d: Delivery, requestId: string): Promise<DeliveryResult> {
-  const leadId = d.lead_id ?? (d.trigger_event === "BOOKING_CREATED"
-    ? null
-    : await findLeadByBooking(d.booking_uid, d.previous_booking_uid));
-  if (leadId === null) {
-    await sql`
-      UPDATE calendar_webhook_deliveries
-      SET reason = 'no_matching_booking', updated_at = NOW()
-      WHERE id = ${d.id} AND state = 'PENDING'
-    `;
-    return "pending";
-  }
-
-  const externalId = d.delivery_key.slice(d.trigger_event.length + 1);
-  const applied = await applyCalendarEvent(
-    leadId, EVENT_TYPES[d.trigger_event], d.booking_uid, externalId,
-    {
-      actorType: "CALENDAR_PROVIDER",
-      source: "api/webhooks/calendar",
-      requestId,
-      externalId,
-      metadata: {
-        bookingUid: d.booking_uid,
-        previousBookingUid: d.previous_booking_uid ?? undefined,
-        startTime: d.start_time ?? undefined,
-        endTime: d.end_time ?? undefined,
-      },
-    },
-    d.previous_booking_uid ?? undefined,
-    d.id
-  );
-  if (!applied.ok) {
-    // A mismatch can resolve itself when an earlier event arrives. A forbidden
-    // transition cannot, so it goes to the operator.
-    const state = applied.reason === "booking_mismatch" ? "PENDING" : "REVIEW";
-    await sql`
-      UPDATE calendar_webhook_deliveries
-      SET state = ${state}, reason = ${applied.reason}, updated_at = NOW()
-      WHERE id = ${d.id} AND state = 'PENDING'
-    `;
-    return state === "PENDING" ? "pending" : "review";
-  }
-  return applied.duplicate ? "duplicate" : "applied";
-}
-
 /**
- * Applies PENDING deliveries whose booking a lead now holds, plus any whose
- * processing was interrupted (no reason recorded). A booking held behind
- * another one is applied only once its lead has no active meeting, and goes to
- * the operator instead if its start time has passed by then.
+ * Settles every lead that has a PENDING delivery it can now account for:
+ * interrupted ones, and ones whose booking has since become known.
  */
 async function replayPending(requestId: string): Promise<void> {
   for (let pass = 0; pass < 20; pass++) {
     let progressed = false;
-    // Page by id so rows that stay open never block later ones.
+    // Page by id so deliveries that stay open never block later ones.
     for (let lastId = 0; ; ) {
       const { rows } = await sql`
-        SELECT d.id, d.trigger_event, d.delivery_key, d.booking_uid,
-               d.previous_booking_uid, d.start_time, d.end_time, d.lead_id, d.state, d.reason
+        SELECT d.id, d.booking_uid, d.previous_booking_uid, d.lead_id
         FROM calendar_webhook_deliveries d
         WHERE d.state = 'PENDING' AND d.id > ${lastId} AND (
           (d.reason IS NULL AND d.updated_at < NOW() - INTERVAL '1 minute')
-          OR (d.trigger_event <> 'BOOKING_CREATED' AND EXISTS (
-            SELECT 1 FROM demo_requests l
-            WHERE l.calendar_event_id IN (d.booking_uid, d.previous_booking_uid)))
-          OR (d.trigger_event = 'BOOKING_CREATED' AND d.reason IS NOT NULL AND EXISTS (
-            SELECT 1 FROM demo_requests l
-            WHERE l.id = d.lead_id AND l.lead_status <> 'MEETING_SCHEDULED'))
-        )
+          OR EXISTS (SELECT 1 FROM demo_requests l
+            WHERE l.calendar_event_id IN (d.booking_uid, d.previous_booking_uid)
+              AND l.id = COALESCE(d.lead_id, l.id))
+          OR EXISTS (SELECT 1 FROM calendar_webhook_deliveries o
+            WHERE o.lead_id IS NOT NULL AND o.id <> d.id
+              AND o.booking_uid IN (d.booking_uid, d.previous_booking_uid)
+              AND o.lead_id = COALESCE(d.lead_id, o.lead_id)))
         ORDER BY d.id LIMIT 50
       `;
       if (rows.length === 0) break;
-      for (const d of rows as unknown as Delivery[]) {
+      for (const d of rows) {
         lastId = Number(d.id);
         try {
-          if (d.trigger_event === "BOOKING_CREATED" && d.reason !== null &&
-              !(Date.parse(d.start_time ?? "") > Date.now())) {
-            await sql`
-              UPDATE calendar_webhook_deliveries
-              SET state = 'REVIEW', reason = 'start_time_passed', updated_at = NOW()
-              WHERE id = ${d.id} AND state = 'PENDING'
-            `;
-            continue;
+          const leadId = (d.lead_id as number | null) ??
+            (await findLeadByBooking(d.booking_uid as string, d.previous_booking_uid as string | null));
+          if (leadId !== null && (await settleLeadBookings(leadId, context(requestId))) === "applied") {
+            progressed = true;
           }
-          const result = await applyDelivery(d, requestId);
-          if (result === "applied" || result === "duplicate") progressed = true;
         } catch (error) {
           // One failing delivery must not block the others; it stays PENDING.
           console.error(`[calendar-webhook:${requestId}] replay of delivery ${d.id} failed:`, error);
@@ -395,24 +327,35 @@ export async function processCalendarDelivery(
        WHERE lower(l.email) = ${claim.email}::text HAVING COUNT(l.id) = 1)
     ) AS lead_id) claim
     ON CONFLICT (delivery_key) DO UPDATE SET updated_at = NOW()
-    RETURNING id, trigger_event, delivery_key, booking_uid, previous_booking_uid,
-              start_time, end_time, lead_id, state, reason
+    RETURNING id, lead_id, state
   `, 5).catch((error) => {
     console.error(`[calendar-webhook:${requestId}] UNCAPTURED ${event.trigger} ${event.bookingUid}`);
     throw error;
   });
-  const delivery = rows[0] as unknown as Delivery;
+  const delivery = rows[0];
   if (delivery.state === "APPLIED") return "duplicate";
   if (delivery.state === "REVIEW") return "review";
 
-  const result = await withRetry(() => applyDelivery(delivery, requestId));
+  const settled: SettleResult = await withRetry(async () => {
+    const leadId = (delivery.lead_id as number | null) ??
+      (await findLeadByBooking(event.bookingUid, event.previousBookingUid ?? null));
+    const result = leadId === null ? "pending" : await settleLeadBookings(leadId, context(requestId));
+    if (result === "pending") {
+      await sql`
+        UPDATE calendar_webhook_deliveries SET reason = 'no_matching_booking', updated_at = NOW()
+        WHERE id = ${delivery.id} AND state = 'PENDING'
+      `;
+    }
+    return result;
+  });
   try {
     await withRetry(() => replayPending(requestId));
   } catch (error) {
     // This delivery is settled; the others stay PENDING for the next replay.
     console.error(`[calendar-webhook:${requestId}] replay failed:`, error);
   }
-  return result;
+  // Unchanged: a concurrent copy of this delivery was settled first.
+  return settled === "unchanged" ? "duplicate" : settled;
 }
 
 /** Scheduled replay. Returns what is still open, for monitoring. */

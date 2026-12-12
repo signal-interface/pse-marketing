@@ -221,7 +221,7 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
   it("holds a second booking and applies it when the first is cancelled", async () => {
     const id = await addLead("s@t.co");
     await created(id, "s@t.co", "A");
-    expect(await created(id, "s@t.co", "C")).toMatchObject({ handled: false });
+    expect(await created(id, "s@t.co", "C")).toMatchObject({ handled: true });
     expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "A" });
     await cancelled("A");
     expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "C" });
@@ -334,14 +334,14 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
     await h.pool.query(`
       INSERT INTO calendar_webhook_deliveries
         (delivery_key, trigger_event, booking_uid, start_time, lead_id, reason)
-      SELECT 'BOOKING_CREATED:old' || n, 'BOOKING_CREATED', 'old' || n, '2020-01-01T00:00:00Z', $1, 'booking_mismatch'
+      SELECT 'BOOKING_CANCELLED:old' || n, 'BOOKING_CANCELLED', 'old' || n, NULL, $1, 'no_matching_booking'
       FROM generate_series(1, 120) n`, [old]);
     const id = await addLead("new@t.co");
     await h.pool.query(`
       INSERT INTO calendar_webhook_deliveries
         (delivery_key, trigger_event, booking_uid, start_time, lead_id, updated_at)
       VALUES ('BOOKING_CREATED:N', 'BOOKING_CREATED', 'N', $2, $1, NOW() - INTERVAL '5 minutes')`, [id, FUTURE]);
-    expect(await (await cron("Bearer cron-test")).json()).toEqual({ ok: true, pending: 0, review: 120 });
+    expect(await (await cron("Bearer cron-test")).json()).toEqual({ ok: true, pending: 120, review: 0 });
     expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "N" });
     expect(await lead(old)).toEqual({ status: "NEW", uid: null });
   });
@@ -443,6 +443,8 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
     ["two reschedules, original also cancelled", ["+A", "A>B", "-A", "B>C"], "MEETING_SCHEDULED", "C"],
     ["cancelled, then booked again", ["+A", "-A", "+D"], "MEETING_SCHEDULED", "D"],
     ["rescheduled, cancelled, then booked again", ["+A", "A>B", "-B", "+D"], "MEETING_SCHEDULED", "D"],
+    ["original cancelled late, other booking over, replacement live", ["+A", "-A", "+D", "-D", "A>B"], "MEETING_SCHEDULED", "B"],
+    ["two reschedules, every slot cancelled", ["+A", "A>B", "B>C", "-A", "-C"], "NURTURE", "C"],
   ])("converges in every order: %s", async (_name, history, status, uid) => {
     const wrong: string[] = [];
     for (const order of permutations(history)) {
@@ -454,8 +456,86 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
         else await moved(step[0], step[2]);
       }
       const got = await lead(id);
-      if (got.status !== status || got.uid !== uid) wrong.push(`${order.join(" ")} => ${got.status} ${got.uid}`);
+      const open = (await deliveries()).filter((d) => !d.endsWith("APPLIED"));
+      const trail = (await events(id)).filter((e) => e.startsWith("MEETING_")).length;
+      if (got.status !== status || got.uid !== uid || open.length || trail !== history.length) {
+        wrong.push(`${order.join(" ")} => ${got.status} ${got.uid} open: ${open.join()} events: ${trail}`);
+      }
     }
     expect(wrong).toEqual([]);
   }, 60_000);
+
+  it.each([[null], [""], ["not a time"], ["2020-01-01T00:00:00Z"]])(
+    "sends a reschedule that would reopen a nurtured lead at time %j to review", async (startTime) => {
+      const id = await addLead("nan@t.co");
+      await created(id, "nan@t.co", "A");
+      await cancelled("A");
+      expect(await send("BOOKING_RESCHEDULED", { uid: "B", rescheduleUid: "A", startTime })).toMatchObject({ handled: false });
+      expect(await lead(id)).toEqual({ status: "NURTURE", uid: "A" });
+      expect((await deliveries()).at(-1)).toBe("RESCHEDULED B REVIEW");
+    });
+
+  it("does not reopen a lead the team nurtured while its old booking was still live", async () => {
+    const id = await addLead("man@t.co");
+    await created(id, "man@t.co", "A");
+    await created(id, "man@t.co", "C");
+    await h.pool.query("UPDATE demo_requests SET lead_status = 'NURTURE' WHERE id = $1", [id]);
+    await cancelled("C");
+    expect(await lead(id)).toEqual({ status: "NURTURE", uid: "A" });
+  });
+
+  it("keeps a signed reference from attaching someone else's booking history", async () => {
+    const a = await addLead("a1@t.co");
+    const b = await addLead("b1@t.co");
+    await created(a, "a1@t.co", "A");
+    await send("BOOKING_CANCELLED", { uid: "A", attendees: [{ email: "b1@t.co" }], metadata: { leadRef: refFor(b, "b1@t.co") } });
+    expect(await lead(a)).toEqual({ status: "MEETING_SCHEDULED", uid: "A" });
+    expect(await lead(b)).toEqual({ status: "NEW", uid: null });
+  });
+
+  // Random valid Cal.com histories with overlapping bookings, delivered
+  // shuffled, duplicated and concurrently. Seeded, so a failure reproduces.
+  it("matches Cal.com after random histories in random order", async () => {
+    let seed = Number(process.env.CALENDAR_FUZZ_SEED ?? 20261211);
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return Math.floor((seed / 2147483648) * n);
+    };
+    const wrong: string[] = [];
+    for (let round = 0; round < Number(process.env.CALENDAR_FUZZ_ROUNDS ?? 60); round++) {
+      await h.pool.query("TRUNCATE demo_requests RESTART IDENTITY CASCADE");
+      const id = await addLead("fuzz@t.co");
+      const live: string[] = ["u0"];
+      const steps: (() => Promise<unknown>)[] = [() => created(id, "fuzz@t.co", "u0")];
+      const names = ["+u0"];
+      for (let n = 1, total = 2 + rand(6); n < total; n++) {
+        const uid = `u${n}`;
+        const roll = rand(3);
+        if (live.length === 0 || roll === 0) {
+          steps.push(() => created(id, "fuzz@t.co", uid)); live.push(uid); names.push(`+${uid}`);
+          continue;
+        }
+        const [target] = live.splice(rand(live.length), 1);
+        if (roll === 1) { steps.push(() => moved(target, uid)); live.push(uid); names.push(`${target}>${uid}`); }
+        else { steps.push(() => cancelled(target)); names.push(`-${target}`); }
+      }
+      const order = steps.map((_, i) => i);
+      order.push(...order.filter(() => rand(4) === 0));
+      for (let i = order.length - 1; i > 0; i--) { const j = rand(i + 1); [order[i], order[j]] = [order[j], order[i]]; }
+      for (let i = 0; i < order.length; ) {
+        const batch = order.slice(i, (i += 1 + rand(3)));
+        await Promise.all(batch.map((k) => steps[k]()));
+      }
+      const got = await lead(id);
+      const open = (await deliveries()).filter((d) => !d.endsWith("APPLIED")).length;
+      const trail = (await events(id)).filter((e) => e.startsWith("MEETING_")).length;
+      const ok = live.length
+        ? got.status === "MEETING_SCHEDULED" && live.includes(got.uid)
+        : got.status === "NURTURE";
+      if (!ok || open || trail !== steps.length) {
+        wrong.push(`${order.map((k) => names[k]).join(" ")} => ${got.status} ${got.uid} live=${live} open=${open} events=${trail}/${steps.length}`);
+      }
+    }
+    expect(wrong).toEqual([]);
+  }, 600_000);
 });

@@ -3,7 +3,7 @@
 // Commercial lead lifecycle for the PSE discovery workflow.
 //
 // Ratified doctrine (do not violate):
-// - transitionLead() and the lifecycle-owned atomic applyCalendarEvent() are
+// - transitionLead() and the lifecycle-owned atomic settleLeadBookings() are
 //   the ONLY permitted writers of demo_requests.lead_status.
 //   Routes may not UPDATE lead_status directly.
 // - Every lifecycle change appends a row to lead_events inside the same
@@ -269,159 +269,210 @@ export async function transitionLead(
 }
 
 // ---------------------------------------------------------------------------
-// Cal.com webhook: one transaction for event + booking ref + lifecycle.
-// All status writes remain here, in the commercial lifecycle owner.
+// Cal.com bookings: lead state is derived from the stored booking history.
+//
+// Cal.com guarantees neither order nor redelivery, so no delivery is applied
+// as a step. Each settlement locks the lead, reads every delivery linked to it
+// and computes which bookings are live. The result depends on which
+// deliveries exist, not on the order they arrived in.
 // ---------------------------------------------------------------------------
 
-export type CalendarLifecycleEvent = "MEETING_BOOKED" | "MEETING_RESCHEDULED" | "MEETING_CANCELLED";
+interface LedgerRow {
+  id: string;
+  trigger_event: "BOOKING_CREATED" | "BOOKING_RESCHEDULED" | "BOOKING_CANCELLED";
+  delivery_key: string;
+  booking_uid: string;
+  previous_booking_uid: string | null;
+  start_time: string | null;
+  end_time: string | null;
+  state: "PENDING" | "APPLIED" | "REVIEW";
+}
 
-export type CalendarApplyResult =
-  | { ok: true; duplicate: boolean }
-  | { ok: false; reason: "not_found" | "invalid_transition" | "booking_mismatch" | "lead_progressed" };
+const BOOKING_EVENTS = {
+  BOOKING_CREATED: "MEETING_BOOKED",
+  BOOKING_RESCHEDULED: "MEETING_RESCHEDULED",
+  BOOKING_CANCELLED: "MEETING_CANCELLED",
+} as const satisfies Record<LedgerRow["trigger_event"], LeadEventType>;
 
-export async function applyCalendarEvent(
-  leadId: number,
-  eventType: CalendarLifecycleEvent,
-  bookingUid: string,
-  externalId: string,
-  ctx: EventContext,
-  previousBookingUid?: string,
-  /** calendar_webhook_deliveries row settled in the same transaction. */
-  deliveryId?: number
-): Promise<CalendarApplyResult> {
-  const client = await db.connect();
-  const settleDelivery = async () => {
-    if (deliveryId === undefined) return;
-    await client.sql`
-      UPDATE calendar_webhook_deliveries
-      SET state = 'APPLIED', reason = NULL, lead_id = ${leadId}, updated_at = NOW()
-      WHERE id = ${deliveryId} AND state <> 'APPLIED'
-    `;
+const isFuture = (time: string | null): boolean => Date.parse(time ?? "") > Date.now();
+
+interface BookingOutcome {
+  /** Deliveries that belong to a known booking of this lead. */
+  connected: Set<string>;
+  status: LeadStatus;
+  bookingUid: string | null;
+  /** Set when the new deliveries need an operator; nothing else changes then. */
+  review: string | null;
+}
+
+/** Pure: what the lead should look like, given its ledger and current state. */
+export function deriveBookingOutcome(
+  rows: LedgerRow[],
+  from: LeadStatus,
+  currentUid: string | null
+): BookingOutcome {
+  // Bookings known to be this lead's: created ones, the stored one, and
+  // everything a reschedule leads to from there.
+  const known = new Set(rows.filter((r) => r.trigger_event === "BOOKING_CREATED").map((r) => r.booking_uid));
+  if (currentUid) known.add(currentUid);
+  const moves = rows.filter((r) => r.trigger_event === "BOOKING_RESCHEDULED");
+  for (let size = -1; size !== known.size; ) {
+    size = known.size;
+    for (const m of moves) if (m.previous_booking_uid && known.has(m.previous_booking_uid)) known.add(m.booking_uid);
+  }
+  const linked = rows.filter((r) => known.has(r.booking_uid));
+  const connected = new Set(linked.map((r) => r.id));
+
+  const replacedBy = new Map<string, string>();
+  const ended = new Set<string>();
+  for (const r of linked) {
+    if (r.trigger_event === "BOOKING_CANCELLED") ended.add(r.booking_uid);
+    if (r.trigger_event === "BOOKING_RESCHEDULED" && r.previous_booking_uid && r.previous_booking_uid !== r.booking_uid) {
+      ended.add(r.previous_booking_uid);
+      replacedBy.set(r.previous_booking_uid, r.booking_uid);
+    }
+  }
+  const bookings = linked.filter((r) => r.trigger_event !== "BOOKING_CANCELLED");
+  const live = bookings.filter((r) => !ended.has(r.booking_uid));
+  const isNew = (r: LedgerRow) => r.state === "PENDING";
+  const freshLive = live.filter(isNew);
+  const follow = (uid: string | null) => {
+    const seen = new Set<string>();
+    while (uid && replacedBy.has(uid) && !seen.has(uid)) { seen.add(uid); uid = replacedBy.get(uid)!; }
+    return uid;
   };
+  // Prefer what the current booking became, then the newest.
+  const pick = (from_: LedgerRow[]) =>
+    from_.find((r) => r.booking_uid === follow(currentUid))?.booking_uid ?? from_.at(-1)?.booking_uid ?? null;
+  const lastKnown = follow(currentUid) ?? follow(bookings.at(-1)?.booking_uid ?? null);
+  const result = (status: LeadStatus, bookingUid: string | null): BookingOutcome =>
+    ({ connected, status, bookingUid, review: null });
+  const review = (reason: string): BookingOutcome =>
+    ({ connected, status: from, bookingUid: currentUid, review: reason });
+
+  if (from === "MEETING_SCHEDULED") {
+    // The stored booking stands until the ledger says it ended.
+    if (currentUid && !ended.has(currentUid)) return result(from, currentUid);
+    const next = pick(live.filter((r) => isNew(r) || isFuture(r.start_time)));
+    return next ? result(from, next) : result("NURTURE", lastKnown);
+  }
+  if (from === "NURTURE") {
+    // Only a newly reported meeting that is still ahead reopens the lead.
+    if (freshLive.length === 0) return result(from, lastKnown);
+    const next = pick(freshLive.filter((r) => isFuture(r.start_time)));
+    return next ? result("MEETING_SCHEDULED", next) : review("start_time_passed");
+  }
+  // Any other stage: a new booking may start a meeting, but a late change to
+  // an old meeting must not undo later sales progress.
+  const hasNewBooking = linked.some((r) => isNew(r) && r.trigger_event === "BOOKING_CREATED");
+  const hadMeeting = linked.some((r) => r.state === "APPLIED");
+  if (hadMeeting && !hasNewBooking) return review("lead_progressed");
+  const next = pick(live);
+  const to: LeadStatus = next ? "MEETING_SCHEDULED" : "NURTURE";
+  return canTransition(from, to) ? result(to, next ?? lastKnown) : review("invalid_transition");
+}
+
+export type SettleResult = "applied" | "unchanged" | "pending" | "review";
+
+/** Brings one lead in line with its booking history, in one transaction. */
+export async function settleLeadBookings(leadId: number, ctx: EventContext): Promise<SettleResult> {
+  const client = await db.connect();
   try {
     await client.sql`BEGIN`;
-    // Serialize each webhook against the current lead, so conflicting events
-    // cannot interleave their side effects.
+    const { rows: leads } = await client.sql`
+      SELECT lead_status, calendar_event_id FROM demo_requests WHERE id = ${leadId} FOR UPDATE
+    `;
+    if (leads.length !== 1) {
+      await client.sql`ROLLBACK`;
+      return "pending";
+    }
+    const from = leads[0].lead_status as LeadStatus;
+    const currentUid = leads[0].calendar_event_id as string | null;
+
+    // Claim unattributed deliveries about bookings this lead has ever held.
+    for (let claimed = 1; claimed > 0; ) {
+      const { rows } = await client.sql`
+        UPDATE calendar_webhook_deliveries d
+        SET lead_id = ${leadId}, updated_at = NOW()
+        WHERE d.lead_id IS NULL AND d.state = 'PENDING' AND (
+          d.booking_uid = ${currentUid} OR d.previous_booking_uid = ${currentUid}
+          OR EXISTS (
+            SELECT 1 FROM calendar_webhook_deliveries o
+            WHERE o.lead_id = ${leadId} AND o.booking_uid IN (d.booking_uid, d.previous_booking_uid)))
+        RETURNING d.id
+      `;
+      claimed = rows.length;
+    }
+
     const { rows } = await client.sql`
-      SELECT lead_status, calendar_event_id
-      FROM demo_requests WHERE id = ${leadId} FOR UPDATE
+      SELECT id, trigger_event, delivery_key, booking_uid, previous_booking_uid, start_time, end_time, state
+      FROM calendar_webhook_deliveries WHERE lead_id = ${leadId} ORDER BY id
     `;
-    if (rows.length !== 1) {
-      await client.sql`ROLLBACK`;
-      return { ok: false, reason: "not_found" };
-    }
-    const from = rows[0].lead_status as LeadStatus;
-    const priorBooking = rows[0].calendar_event_id as string | null;
-    // A copy of an event already recorded is a duplicate, even if the lead has
-    // since moved to a newer booking.
-    const { rows: recorded } = await client.sql`
-      SELECT id FROM lead_events
-      WHERE event_type = ${eventType} AND external_id = ${externalId} LIMIT 1
-    `;
-    if (recorded.length > 0) {
-      await settleDelivery();
+    const ledger = (rows as unknown as LedgerRow[]).map((r) => ({ ...r, id: String(r.id) }));
+    const outcome = deriveBookingOutcome(ledger, from, currentUid);
+    const fresh = ledger.filter((r) => r.state === "PENDING" && outcome.connected.has(r.id));
+    if (fresh.length === 0) {
+      const waiting = ledger.some((r) => r.state === "PENDING");
       await client.sql`COMMIT`;
-      return { ok: true, duplicate: true };
-    }
-    // This single-booking lead model must not silently replace an already
-    // attributed meeting when a different BOOKING_CREATED arrives later.
-    // Legitimate provider reschedules use MEETING_RESCHEDULED with the
-    // authenticated previous UID; multi-booking leads need operator review.
-    if (eventType === "MEETING_BOOKED" && priorBooking !== null &&
-        priorBooking !== bookingUid && from === "MEETING_SCHEDULED") {
-      await client.sql`ROLLBACK`;
-      return { ok: false, reason: "booking_mismatch" };
-    }
-    const to: LeadStatus =
-      eventType === "MEETING_CANCELLED" ? "NURTURE" : "MEETING_SCHEDULED";
-
-    // Late cancellation/reschedule for an older booking must not mutate the
-    // newest calendar state. If the event is not yet matched, do not guess.
-    const matchesPriorBooking = priorBooking === bookingUid ||
-      (eventType === "MEETING_RESCHEDULED" &&
-       typeof previousBookingUid === "string" && previousBookingUid.length > 0 &&
-       priorBooking === previousBookingUid);
-    if (eventType !== "MEETING_BOOKED" && !matchesPriorBooking) {
-      await client.sql`ROLLBACK`;
-      return { ok: false, reason: "booking_mismatch" };
-    }
-    // A delayed change to an old meeting must not undo later sales progress.
-    if (eventType !== "MEETING_BOOKED" && from !== "MEETING_SCHEDULED" && from !== "NURTURE") {
-      await client.sql`ROLLBACK`;
-      return { ok: false, reason: "lead_progressed" };
-    }
-    // A live replacement reopens a nurtured lead; a meeting already past does not.
-    if (from === "NURTURE" && to === "MEETING_SCHEDULED" &&
-        Date.parse(String(ctx.metadata?.startTime ?? "")) <= Date.now()) {
-      await client.sql`ROLLBACK`;
-      return { ok: false, reason: "lead_progressed" };
-    }
-    const { rows: inserted } = await client.sql`
-      INSERT INTO lead_events
-        (lead_id, event_type, actor_type, actor_id, source,
-         request_id, external_id, metadata)
-      VALUES
-        (${leadId}, ${eventType}, ${ctx.actorType}, ${ctx.actorId ?? null},
-         ${ctx.source ?? null}, ${ctx.requestId ?? null},
-         ${externalId}, ${JSON.stringify(ctx.metadata ?? {})}::jsonb)
-      ON CONFLICT (event_type, external_id) WHERE external_id IS NOT NULL
-      DO NOTHING RETURNING id
-    `;
-    if (inserted.length === 0) {
-      await settleDelivery();
-      await client.sql`COMMIT`;
-      return { ok: true, duplicate: true };
+      return waiting ? "pending" : "unchanged";
     }
 
-    // Check transitions AFTER duplicate detection. A replay of an already
-    // committed booking must remain idempotent even if subsequent legitimate
-    // steps moved the lead to DISCOVERY_COMPLETE or QUALIFIED.
-    if (to !== from && !canTransition(from, to)) {
-      await client.sql`ROLLBACK`;
-      return { ok: false, reason: "invalid_transition" };
+    for (const r of fresh) {
+      if (outcome.review === null) {
+        const externalId = r.delivery_key.slice(r.trigger_event.length + 1);
+        const metadata = {
+          bookingUid: r.booking_uid,
+          previousBookingUid: r.previous_booking_uid ?? undefined,
+          startTime: r.start_time ?? undefined,
+          endTime: r.end_time ?? undefined,
+        };
+        await client.sql`
+          INSERT INTO lead_events
+            (lead_id, event_type, actor_type, actor_id, source, request_id, external_id, metadata)
+          VALUES
+            (${leadId}, ${BOOKING_EVENTS[r.trigger_event]}, ${ctx.actorType}, ${ctx.actorId ?? null},
+             ${ctx.source ?? null}, ${ctx.requestId ?? null}, ${externalId}, ${JSON.stringify(metadata)}::jsonb)
+          ON CONFLICT (event_type, external_id) WHERE external_id IS NOT NULL DO NOTHING
+        `;
+      }
+      await client.sql`
+        UPDATE calendar_webhook_deliveries
+        SET state = ${outcome.review === null ? "APPLIED" : "REVIEW"}, reason = ${outcome.review}, updated_at = NOW()
+        WHERE id = ${r.id}
+      `;
     }
 
-    if (to === "MEETING_SCHEDULED") {
-      // Booked, or replaced by a reschedule whose previous UID matched above.
-      if (from !== "MEETING_SCHEDULED") {
+    if (outcome.status !== from) {
+      if (outcome.status === "MEETING_SCHEDULED") {
         await client.sql`
           UPDATE demo_requests
-          SET calendar_event_id = ${bookingUid},
-              lead_status = 'MEETING_SCHEDULED',
-              meeting_scheduled_at = COALESCE(meeting_scheduled_at, NOW()),
-              updated_at = NOW()
+          SET calendar_event_id = ${outcome.bookingUid}, lead_status = 'MEETING_SCHEDULED',
+              meeting_scheduled_at = COALESCE(meeting_scheduled_at, NOW()), updated_at = NOW()
           WHERE id = ${leadId}
         `;
       } else {
         await client.sql`
           UPDATE demo_requests
-          SET calendar_event_id = ${bookingUid}, updated_at = NOW()
+          SET calendar_event_id = ${outcome.bookingUid}, lead_status = ${outcome.status}, updated_at = NOW()
           WHERE id = ${leadId}
         `;
       }
-    } else if (from !== "NURTURE") {
       await client.sql`
-        UPDATE demo_requests
-        SET lead_status = 'NURTURE', updated_at = NOW()
+        INSERT INTO lead_events
+          (lead_id, event_type, from_status, to_status, actor_type, actor_id, source, request_id, metadata)
+        VALUES
+          (${leadId}, 'STATUS_TRANSITIONED', ${from}, ${outcome.status}, ${ctx.actorType},
+           ${ctx.actorId ?? null}, ${ctx.source ?? null}, ${ctx.requestId ?? null},
+           ${JSON.stringify({ bookingUid: outcome.bookingUid ?? undefined })}::jsonb)
+      `;
+    } else if (outcome.bookingUid !== currentUid) {
+      await client.sql`
+        UPDATE demo_requests SET calendar_event_id = ${outcome.bookingUid}, updated_at = NOW()
         WHERE id = ${leadId}
       `;
     }
-
-    if (to !== from) {
-      await client.sql`
-        INSERT INTO lead_events
-          (lead_id, event_type, from_status, to_status, actor_type,
-           actor_id, source, request_id, metadata)
-        VALUES
-          (${leadId}, 'STATUS_TRANSITIONED', ${from}, ${to},
-           ${ctx.actorType}, ${ctx.actorId ?? null}, ${ctx.source ?? null},
-           ${ctx.requestId ?? null}, ${JSON.stringify(ctx.metadata ?? {})}::jsonb)
-      `;
-    }
-
-    await settleDelivery();
     await client.sql`COMMIT`;
-    return { ok: true, duplicate: false };
+    return outcome.review === null ? "applied" : "review";
   } catch (err) {
     try { await client.sql`ROLLBACK`; } catch { /* retain original error */ }
     throw err;

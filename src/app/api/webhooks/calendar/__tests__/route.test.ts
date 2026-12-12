@@ -23,16 +23,16 @@ vi.mock("@vercel/postgres", () => ({
         state: v[6] && state.leadId === null ? "REVIEW" : "PENDING",
       }] };
     }
-    if (text.includes("calendar_webhook_deliveries")) return { rows: [] };
+    if (text.includes("calendar_webhook_deliveries") && !text.startsWith("SELECT id FROM demo_requests")) return { rows: [] };
     state.lookups.push(text);
     return { rows: state.leadId === null ? [] : [{ id: state.leadId }] };
   },
   db: { connect: vi.fn() },
 }));
 
-const mockApply = vi.fn();
+const mockSettle = vi.fn();
 vi.mock("@/lib/commercial/lifecycle", () => ({
-  applyCalendarEvent: (...args: unknown[]) => mockApply(...args),
+  settleLeadBookings: (...args: unknown[]) => mockSettle(...args),
 }));
 
 import {
@@ -83,7 +83,7 @@ beforeEach(() => {
   process.env.CALCOM_WEBHOOK_SECRET = WEBHOOK_SECRET;
   process.env.CALCOM_EVENT_URL = "https://cal.com/pse/discovery";
   process.env.LINK_SIGNING_SECRET = LINK_SECRET;
-  mockApply.mockResolvedValue({ ok: true, duplicate: false });
+  mockSettle.mockResolvedValue("applied");
 });
 
 afterEach(() => {
@@ -178,16 +178,14 @@ describe("POST /api/webhooks/calendar", () => {
     const res = await POST(signedRequest(bookingPayload("BOOKING_CREATED"), { badSignature: true }));
     expect(res.status).toBe(401);
     expect(state.captured).toHaveLength(0);
-    expect(mockApply).not.toHaveBeenCalled();
+    expect(mockSettle).not.toHaveBeenCalled();
   });
 
   it("claims the lead in a verified reference and never an email alongside it", async () => {
     const res = await POST(signedRequest(bookingPayload("BOOKING_CREATED", { metadata: { leadRef: ref() } })));
     expect(await res.json()).toEqual({ received: true, handled: true });
     expect(claim()).toEqual({ refLeadId: 42, email: null });
-    expect(mockApply).toHaveBeenCalledWith(
-      7, "MEETING_BOOKED", "bk_123", "bk_123",
-      expect.objectContaining({ actorType: "CALENDAR_PROVIDER" }), undefined, 1);
+    expect(mockSettle).toHaveBeenCalledWith(7, expect.objectContaining({ actorType: "CALENDAR_PROVIDER" }));
   });
 
   it.each([[""], [" "], ["invalid"], ["42."], ["42.invalid"], [null], [42], [false], [{ id: 42 }], [["42.sig"]]])(
@@ -196,7 +194,7 @@ describe("POST /api/webhooks/calendar", () => {
       const res = await POST(signedRequest(bookingPayload("BOOKING_CREATED", { metadata: { leadRef } })));
       expect(await res.json()).toEqual({ received: true, handled: false });
       expect(claim()).toEqual({ refLeadId: null, email: null });
-      expect(mockApply).not.toHaveBeenCalled();
+      expect(mockSettle).not.toHaveBeenCalled();
     });
 
   it("claims a single attendee email only when no reference was supplied", async () => {
@@ -209,9 +207,9 @@ describe("POST /api/webhooks/calendar", () => {
   });
 
   it.each([
-    ["BOOKING_CANCELLED", "MEETING_CANCELLED", "bk_new", undefined],
-    ["BOOKING_RESCHEDULED", "MEETING_RESCHEDULED", "bk_new:2026-08-01T15:00:00Z", "bk_123"],
-  ])("%s without a reference resolves by stored booking UID, not email", async (trigger, type, externalId, previous) => {
+    ["BOOKING_CANCELLED", "bk_new", null],
+    ["BOOKING_RESCHEDULED", "bk_new:2026-08-01T15:00:00Z", "bk_123"],
+  ])("%s without a reference resolves by stored booking UID, not email", async (trigger, externalId, previous) => {
     const res = await POST(signedRequest(
       bookingPayload(trigger, { uid: "bk_new", rescheduleUid: "bk_123", metadata: undefined })));
     expect(await res.json()).toEqual({ received: true, handled: true });
@@ -219,24 +217,25 @@ describe("POST /api/webhooks/calendar", () => {
     expect(state.lookups).toHaveLength(1);
     expect(state.lookups[0]).toContain("calendar_event_id");
     expect(state.lookups[0]).not.toContain("email");
-    expect(mockApply).toHaveBeenCalledWith(7, type, "bk_new", externalId, expect.anything(), previous, 1);
+    expect(mockSettle).toHaveBeenCalledWith(7, expect.anything());
+    expect(state.captured[0].slice(0, 4)).toEqual([`${trigger}:${externalId}`, trigger, "bk_new", previous]);
   });
 
   it("reports a duplicate without applying the event twice", async () => {
-    mockApply.mockResolvedValueOnce({ ok: true, duplicate: true });
+    mockSettle.mockResolvedValueOnce("unchanged");
     const res = await POST(signedRequest(bookingPayload("BOOKING_CREATED")));
     expect(await res.json()).toMatchObject({ duplicate: true });
-    expect(mockApply).toHaveBeenCalledTimes(1);
+    expect(mockSettle).toHaveBeenCalledTimes(1);
   });
 
   it("keeps failed business-rule reconciliations visibly unhandled", async () => {
-    mockApply.mockResolvedValueOnce({ ok: false, reason: "invalid_transition" });
+    mockSettle.mockResolvedValueOnce("review");
     const res = await POST(signedRequest(bookingPayload("BOOKING_CREATED")));
     expect(await res.json()).toEqual({ received: true, handled: false });
   });
 
   it("returns 500 when the database stays down, with the delivery already recorded", async () => {
-    mockApply.mockRejectedValue(new Error("db disconnected"));
+    mockSettle.mockRejectedValue(new Error("db disconnected"));
     const res = await POST(signedRequest(bookingPayload("BOOKING_CREATED")));
     expect(res.status).toBe(500);
     expect(state.captured).toHaveLength(1);
