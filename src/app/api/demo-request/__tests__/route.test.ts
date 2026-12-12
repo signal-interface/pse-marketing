@@ -374,6 +374,7 @@ describe("temporary PSE discovery-first intake", () => {
       vi.stubEnv("CALCOM_DISCOVERY_EVENT_URL", bad);
       expect(await (await POST(makeRequest(VALID_BODY))).json()).toEqual({ success: true, discoveryOnly: true });
       expect(mockSend).toHaveBeenCalledTimes(2);
+      expect(mockSend.mock.calls[1][0].html).toContain("A member of our team will follow up with scheduling details.");
       expect(mockSend.mock.calls[1][0].html).not.toContain("Book a 15-minute PSE discovery call");
       expect(mockSend.mock.calls[1][0].html).not.toContain(demo);
     }
@@ -381,6 +382,7 @@ describe("temporary PSE discovery-first intake", () => {
   it("never falls back to the demo event when only that one is configured", async () => {
     vi.stubEnv("CALCOM_DISCOVERY_EVENT_URL", undefined);
     expect(await (await POST(makeRequest(VALID_BODY))).json()).toEqual({ success: true, discoveryOnly: true });
+    expect(mockSend.mock.calls[1][0].html).toContain("A member of our team will follow up with scheduling details.");
     expect(mockSend.mock.calls[1][0].html).not.toContain("cal.com");
   });
 });

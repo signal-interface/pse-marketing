@@ -123,3 +123,11 @@ it("discovery confirmation uses the server link, without the demo CTA", () => {
   expect(markup).toContain("Book a 15-minute PSE discovery call");
   expect(markup).not.toContain("Schedule your PSE demonstration");
 });
+
+it("discovery confirmation without a link promises follow-up and offers no booking", () => {
+  const markup = render(<DemoRequestForm />, [undefined, true, null, true, false]);
+  expect(markup).toContain("Your request is in. We\u2019ll follow up with scheduling details.");
+  expect(markup).not.toContain("cal.com");
+  expect(markup).not.toContain("Schedule your PSE demonstration");
+  expect(markup).not.toContain("Book a 15-minute");
+});
