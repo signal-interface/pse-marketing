@@ -411,11 +411,15 @@ export async function settleLeadBookings(leadId: number, ctx: EventContext): Pro
     const from = leads[0].lead_status as LeadStatus;
     const currentUid = leads[0].calendar_event_id as string | null;
 
-    // Claim unattributed deliveries about bookings this lead has ever held.
+    // Claim unattributed deliveries about bookings this lead has ever held. One
+    // whose signed reference names another lead is held for review instead.
     for (let claimed = 1; claimed > 0; ) {
       const { rows } = await client.sql`
         UPDATE calendar_webhook_deliveries d
-        SET lead_id = ${leadId}, updated_at = NOW()
+        SET lead_id = CASE WHEN COALESCE(d.claimed_lead_id, ${leadId}) = ${leadId} THEN ${leadId}::int END,
+            state = CASE WHEN COALESCE(d.claimed_lead_id, ${leadId}) = ${leadId} THEN 'PENDING' ELSE 'REVIEW' END,
+            reason = CASE WHEN COALESCE(d.claimed_lead_id, ${leadId}) = ${leadId} THEN d.reason ELSE 'reference_conflict' END,
+            updated_at = NOW()
         WHERE d.lead_id IS NULL AND d.state = 'PENDING' AND (
           d.booking_uid = ${currentUid} OR d.previous_booking_uid = ${currentUid}
           OR EXISTS (

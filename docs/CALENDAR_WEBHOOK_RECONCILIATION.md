@@ -9,7 +9,7 @@ from all of its stored deliveries, so arrival order does not matter.
 |---|---|---|
 | `APPLIED` | Counted in the lead's booking history and recorded in `lead_events`. The lead shows its next live booking even if it has several | None |
 | `PENDING` | Waiting for an earlier delivery, or interrupted | Replays on the next delivery and hourly (`/api/cron/calendar-replay`) |
-| `REVIEW` | Not attributable (`unattributed`), without a readable start time (`unreadable_time`), not permitted (`invalid_transition`), about a lead that has since moved on (`lead_progressed`), or would reopen a nurtured lead without a future time (`start_time_passed`), or about a booking itself in review (`booking_in_review`) | Operator decides, see Repair |
+| `REVIEW` | Not attributable (`unattributed`), naming a different lead than its booking (`reference_conflict`), without a readable start time (`unreadable_time`), not permitted (`invalid_transition`), about a lead that has since moved on (`lead_progressed`), or would reopen a nurtured lead without a future time (`start_time_passed`), or about a booking itself in review (`booking_in_review`) | Operator decides, see Repair |
 
 ## Daily check while bookings are open
 
@@ -34,7 +34,8 @@ Run weekly while bookings are open, and after any database incident or
 1. In Cal.com open Bookings for the discovery event. For every booking made or
    changed since the last check, write one line: `<booking uid> active` or
    `<booking uid> cancelled`. Cal.com shows the original of a rescheduled
-   booking as cancelled; enter it that way, plus its replacement.
+   booking as cancelled; enter it that way, plus its replacement. If the event
+   has no bookings at all, write the single line `none`.
 2. `POSTGRES_URL_NON_POOLING=... node scripts/reconcile-calendar.mjs < bookings.txt`.
    It is read-only and exits non-zero on any difference.
 3. `MISSING` means a booking, reschedule or cancellation never arrived. Enter it
@@ -59,7 +60,7 @@ POSTGRES_URL_NON_POOLING=... node scripts/reconcile-calendar.mjs --by "<name>" <
 | Booking never recorded | `created <uid> <start ISO time> <lead id>` |
 | Reschedule never recorded | `rescheduled <old uid> <new uid> <start ISO time>` |
 | Cancellation never recorded | `cancelled <uid>` |
-| `REVIEW`, `unattributed`, and you know the lead | `attribute <delivery id> <lead id>` |
+| `REVIEW`, `unattributed` or `reference_conflict`, and you know the lead | `attribute <delivery id> <lead id>` |
 | `REVIEW`, handled outside this system | `close <delivery id>` |
 
 Run the comparison again after the next full hour. It should be clean.

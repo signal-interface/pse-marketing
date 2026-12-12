@@ -101,6 +101,9 @@ const cancelled = (uid: string) => send("BOOKING_CANCELLED", { uid });
 
 const BOOKED = { received: true, handled: true, status: 200 };
 
+// Some cases replay over a hundred histories; allow for slow CI disks.
+vi.setConfig({ testTimeout: 120_000 });
+
 describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
   beforeAll(async () => {
     const target = new URL(url!);
@@ -412,7 +415,7 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
   });
 
   it("rejects malformed reconciliation input instead of reporting a clean result", () => {
-    for (const bad of ["", "A", "A maybe", "A active extra"]) expect(() => reconcile(bad, [])).toThrow();
+    for (const bad of ["", "A", "A maybe", "A active extra", "none\nA active"]) expect(() => reconcile(bad, [])).toThrow();
   });
 
   it.each([["cancel first", true], ["move first", false]])(
@@ -573,7 +576,8 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
     expect((await deliveries()).every((d) => d.endsWith("APPLIED"))).toBe(true);
   });
 
-  it.each([[null], [""], ["not a time"]])("sends any booking with unreadable time %j to review", async (startTime) => {
+  it.each([[null], [""], ["not a time"], ["1"], ["2099-02-30T10:00:00Z"], ["2099-13-01T10:00:00Z"], ["2099-01-05"],
+    ["2099-01-05T10:00:00"], ["2099-01-05T25:00:00Z"], ["January 5, 2099 10:00 UTC"]])("sends any booking with unreadable time %j to review", async (startTime) => {
     const id = await addLead("bad@t.co");
     expect(await send("BOOKING_CREATED", { uid: "X", startTime, attendees: [{ email: "bad@t.co" }],
       metadata: { leadRef: refFor(id, "bad@t.co") } })).toMatchObject({ handled: false });
@@ -698,10 +702,72 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
   });
 
   it("rejects malformed repairs", () => {
-    for (const bad of [[], ["created", "A"], ["created", "A", "soon", "1"], ["created", "A", FUTURE, "x"],
+    for (const bad of [[], ["created", "A"], ["created", "A", "soon", "1"], ["created", "A", "2099-02-30T10:00:00Z", "1"], ["created", "A", "2099-01-05T10:00:00", "1"], ["created", "A", FUTURE, "x"],
       ["rescheduled", "A", "A", FUTURE], ["cancelled"], ["cancelled", "A", "B"], ["close", "x"], ["drop", "A"]]) {
       expect(() => buildRepair(bad, "Tom Rivera")).toThrow();
     }
     expect(() => buildRepair(["cancelled", "A"], " ")).toThrow();
+  });
+
+  it("accepts an explicitly empty Cal.com inventory, but only if nothing is live here", async () => {
+    expect(reconcile("none", await ledger())).toEqual([]);
+    const id = await addLead("zero@t.co");
+    await created(id, "zero@t.co", "A");
+    expect(reconcile("none\n", await ledger())).toEqual(["EXTRA A: live here, absent from Cal.com"]);
+    await cancelled("A");
+    expect(reconcile("none", await ledger())).toEqual([]);
+  });
+
+  // The booking UID, vouched for by Cal.com's signature, decides the lead. A
+  // valid reference to another lead is a conflict, never a transfer.
+  it.each([["in order", false], ["reschedule first", true]])(
+    "holds a change that references a different lead than the booking's: %s", async (_name, early) => {
+      const a = await addLead("same@t.co");
+      const b = await addLead("same@t.co");
+      const conflicting = () => send("BOOKING_RESCHEDULED", {
+        uid: "new", rescheduleUid: "old", attendees: [{ email: "same@t.co" }], metadata: { leadRef: refFor(b, "same@t.co") } });
+      if (early) await conflicting();
+      await created(a, "same@t.co", "old");
+      if (!early) expect(await conflicting()).toMatchObject({ handled: false });
+      expect(await lead(a)).toEqual({ status: "MEETING_SCHEDULED", uid: "old" });
+      expect(await lead(b)).toEqual({ status: "NEW", uid: null });
+      expect(await deliveries()).toContain("RESCHEDULED new REVIEW");
+      await cancelled("new");
+      expect(await lead(b)).toEqual({ status: "NEW", uid: null });
+      // The operator confirms the booking's own lead; everything then settles.
+      const { rows } = await h.pool.query("SELECT id FROM calendar_webhook_deliveries WHERE state = 'REVIEW'");
+      const { text, values } = buildRepair(["attribute", String(rows[0].id), String(a)], "Tom Rivera");
+      expect((await h.pool.query(text, values)).rowCount).toBe(1);
+      await h.pool.query("UPDATE calendar_webhook_deliveries SET updated_at = NOW() - INTERVAL '5 minutes'");
+      vi.stubEnv("CRON_SECRET", "cron-test");
+      expect(await (await cron("Bearer cron-test")).json()).toEqual({ ok: true, pending: 0, review: 0 });
+      expect(await lead(a)).toEqual({ status: "NURTURE", uid: "new" });
+      expect(await lead(b)).toEqual({ status: "NEW", uid: null });
+    });
+
+  it("never transfers a booking between leads sharing an email, concurrently", async () => {
+    for (let round = 0; round < 25; round++) {
+      await h.pool.query("TRUNCATE demo_requests RESTART IDENTITY CASCADE");
+      await h.pool.query("TRUNCATE calendar_webhook_deliveries RESTART IDENTITY");
+      const a = await addLead("same@t.co");
+      const b = await addLead("same@t.co");
+      await Promise.all([
+        created(a, "same@t.co", "old"),
+        send("BOOKING_RESCHEDULED", { uid: "new", rescheduleUid: "old", attendees: [{ email: "same@t.co" }],
+          metadata: { leadRef: refFor(b, "same@t.co") } }),
+        cancelled("new"),
+      ]);
+      expect(await lead(a)).toEqual({ status: "MEETING_SCHEDULED", uid: "old" });
+      expect(await lead(b)).toEqual({ status: "NEW", uid: null });
+      expect(await deliveries()).toContain("RESCHEDULED new REVIEW");
+    }
+  });
+
+  it("applies a change whose reference agrees with the booking", async () => {
+    const id = await addLead("ok@t.co");
+    await created(id, "ok@t.co", "A");
+    expect(await send("BOOKING_RESCHEDULED", { uid: "B", rescheduleUid: "A", attendees: [{ email: "ok@t.co" }],
+      metadata: { leadRef: refFor(id, "ok@t.co") } })).toEqual(BOOKED);
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "B" });
   });
 });

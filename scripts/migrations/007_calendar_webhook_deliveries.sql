@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS calendar_webhook_deliveries (
   start_time TEXT,
   end_time TEXT,
   lead_id INTEGER REFERENCES demo_requests(id) ON DELETE CASCADE,
+  -- Lead named by a reference on a reschedule or cancellation. The booking UID
+  -- decides the lead; a different claim is held for review.
+  claimed_lead_id INTEGER,
   state TEXT NOT NULL DEFAULT 'PENDING' CHECK (state IN ('PENDING', 'APPLIED', 'REVIEW')),
   reason TEXT,
   -- 'webhook', or the operator who entered a delivery Cal.com never landed.

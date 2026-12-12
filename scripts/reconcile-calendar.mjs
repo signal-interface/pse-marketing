@@ -5,6 +5,7 @@
 //
 // Input, one booking per line: "<booking uid> active" or "<booking uid> cancelled".
 // Cal.com lists the original of a rescheduled booking as cancelled; enter it so.
+// If Cal.com has no bookings at all, the only line is "none".
 //
 //   POSTGRES_URL_NON_POOLING=... node scripts/reconcile-calendar.mjs < bookings.txt
 //
@@ -15,7 +16,7 @@
 //     created <uid> <start ISO time> <lead id>
 //     rescheduled <old uid> <new uid> <start ISO time>
 //     cancelled <uid>
-//     attribute <delivery id> <lead id>   a REVIEW booking with no lead
+//     attribute <delivery id> <lead id>   a REVIEW delivery with no lead
 //     close <delivery id>                 a REVIEW delivery handled elsewhere
 
 import { pathToFileURL } from "node:url";
@@ -41,6 +42,10 @@ export function reconcile(text, ledger) {
     }
   }
   const problems = [];
+  if (lines.length === 1 && lines[0] === "none") {
+    for (const uid of booked) if (!ended.has(uid)) problems.push(`EXTRA ${uid}: live here, absent from Cal.com`);
+    lines.length = 0;
+  }
   for (const line of lines) {
     const match = /^(\S+)\s+(active|cancelled)$/.exec(line);
     if (!match) throw new Error(`Expected "<uid> active" or "<uid> cancelled", got: ${line}`);
@@ -64,7 +69,12 @@ export function buildRepair(args, operator) {
   const by = (operator ?? "").trim();
   const [kind, ...rest] = args;
   const usage = () => new Error(`Unrecognised repair: ${args.join(" ") || "(none)"}`);
-  const isTime = (t) => /^\d{4}-\d{2}-\d{2}T/.test(t) && !Number.isNaN(Date.parse(t));
+  const isTime = (t) => {
+    const m = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.exec(t);
+    if (!m || Number.isNaN(Date.parse(t))) return false;
+    const day = new Date(`${m[1]}T00:00:00Z`);
+    return !Number.isNaN(day.getTime()) && day.toISOString().startsWith(m[1]);
+  };
   const isId = (v) => /^[1-9]\d{0,9}$/.test(v);
   if (!by) throw new Error("--by <your name> is required.");
   const record = (trigger, key, uid, previous, start, leadId) => ({
@@ -85,9 +95,9 @@ export function buildRepair(args, operator) {
   if (kind === "attribute" && rest.length === 2 && rest.every(isId)) {
     return {
       text: `UPDATE calendar_webhook_deliveries
-        SET lead_id = $2, state = 'PENDING', reason = NULL, recorded_by = $3, updated_at = NOW()
-        WHERE id = $1 AND state = 'REVIEW' AND lead_id IS NULL AND trigger_event = 'BOOKING_CREATED'
-          AND reason = 'unattributed'`,
+        SET lead_id = $2, claimed_lead_id = NULL, state = 'PENDING', reason = NULL, recorded_by = $3, updated_at = NOW()
+        WHERE id = $1 AND state = 'REVIEW' AND lead_id IS NULL AND closed_by IS NULL
+          AND reason IN ('unattributed', 'reference_conflict')`,
       values: [Number(rest[0]), Number(rest[1]), by],
     };
   }

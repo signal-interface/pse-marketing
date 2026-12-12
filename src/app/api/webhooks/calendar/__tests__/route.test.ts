@@ -8,8 +8,8 @@ import { NextRequest } from "next/server";
 
 // Attribution, ordering, replay and recovery run against a real database in
 // calendarWebhook.db.test.ts. Here the capture statement is stubbed.
-const state: { leadId: number | null; captured: unknown[][]; lookups: string[] } =
-  { leadId: 7, captured: [], lookups: [] };
+const state: { leadId: number | null; captured: unknown[][]; lookups: string[]; final: string } =
+  { leadId: 7, captured: [], lookups: [], final: "APPLIED" };
 
 vi.mock("@vercel/postgres", () => ({
   sql: async (strings: TemplateStringsArray, ...v: unknown[]) => {
@@ -19,10 +19,11 @@ vi.mock("@vercel/postgres", () => ({
       return { rows: [{
         id: 1, delivery_key: v[0], trigger_event: v[1], booking_uid: v[2],
         previous_booking_uid: v[3], start_time: v[4], end_time: v[5],
-        lead_id: v[7] ? state.leadId : null,
-        state: v[7] && state.leadId === null ? "REVIEW" : "PENDING",
+        lead_id: v[6] ? state.leadId : null,
+        state: v[9] && state.leadId === null ? "REVIEW" : "PENDING",
       }] };
     }
+    if (text.startsWith("SELECT state FROM calendar_webhook_deliveries")) return { rows: [{ state: state.final }] };
     if (text.includes("calendar_webhook_deliveries") && !text.startsWith("SELECT id FROM demo_requests")) return { rows: [] };
     state.lookups.push(text);
     return { rows: state.leadId === null ? [] : [{ id: state.leadId }] };
@@ -80,6 +81,7 @@ beforeEach(() => {
   state.leadId = 7;
   state.captured = [];
   state.lookups = [];
+  state.final = "APPLIED";
   process.env.CALCOM_WEBHOOK_SECRET = WEBHOOK_SECRET;
   process.env.CALCOM_EVENT_URL = "https://cal.com/pse/discovery";
   process.env.LINK_SIGNING_SECRET = LINK_SECRET;
@@ -172,7 +174,7 @@ describe("POST /api/webhooks/calendar", () => {
   const ref = () => new URL(buildSchedulingUrl({ id: 42, email: "jane@acme.com" })!)
     .searchParams.get("metadata[leadRef]")!;
   // Values bound into the capture statement that can identify a lead.
-  const claim = () => ({ refLeadId: state.captured[0][10], email: state.captured[0][12] });
+  const claim = () => ({ refLeadId: state.captured[0][12], email: state.captured[0][14] });
 
   it("rejects invalid signatures without recording anything", async () => {
     const res = await POST(signedRequest(bookingPayload("BOOKING_CREATED"), { badSignature: true }));
@@ -230,6 +232,7 @@ describe("POST /api/webhooks/calendar", () => {
 
   it("keeps failed business-rule reconciliations visibly unhandled", async () => {
     mockSettle.mockResolvedValueOnce("review");
+    state.final = "REVIEW";
     const res = await POST(signedRequest(bookingPayload("BOOKING_CREATED")));
     expect(await res.json()).toEqual({ received: true, handled: false });
   });

@@ -243,6 +243,14 @@ export type DeliveryResult = "applied" | "duplicate" | "pending" | "review";
 const context = (requestId: string) =>
   ({ actorType: "CALENDAR_PROVIDER", source: "api/webhooks/calendar", requestId }) as const;
 
+/** A real calendar time with an explicit zone; Date.parse alone accepts "1" and Feb 30. */
+function isIsoTime(value: string | undefined): boolean {
+  const match = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.exec(value ?? "");
+  if (!match || Number.isNaN(Date.parse(value!))) return false;
+  const day = new Date(`${match[1]}T00:00:00Z`);
+  return !Number.isNaN(day.getTime()) && day.toISOString().startsWith(match[1]);
+}
+
 /** Cal.com may not redeliver, so absorb brief connection failures here. */
 async function withRetry<T>(work: () => Promise<T>, attempts = 3): Promise<T> {
   for (let attempt = 1; ; attempt++) {
@@ -307,7 +315,8 @@ export async function processCalendarDelivery(
   const needsAttribution = event.trigger === "BOOKING_CREATED" || event.leadRef !== undefined;
   const claim = attributionClaim(event);
   // Without a readable time a booking cannot be ranked or judged current.
-  const unreadableTime = event.trigger !== "BOOKING_CANCELLED" && Number.isNaN(Date.parse(event.startTime ?? ""));
+  const unreadableTime = event.trigger !== "BOOKING_CANCELLED" && !isIsoTime(event.startTime);
+  const isCreation = event.trigger === "BOOKING_CREATED";
   const key = `${event.trigger}:${externalIdFor(event)}`;
 
   // Attribution and capture are one statement: if the database is reachable the
@@ -316,10 +325,12 @@ export async function processCalendarDelivery(
   const { rows } = await withRetry(() => sql`
     INSERT INTO calendar_webhook_deliveries
       (delivery_key, trigger_event, booking_uid, previous_booking_uid,
-       start_time, end_time, lead_id, state, reason)
+       start_time, end_time, lead_id, claimed_lead_id, state, reason)
     SELECT ${key}::text, ${event.trigger}::text, ${event.bookingUid}::text,
            ${event.previousBookingUid ?? null}::text, ${event.startTime ?? null}::text,
-           ${event.endTime ?? null}::text, claim.lead_id,
+           ${event.endTime ?? null}::text,
+           CASE WHEN ${isCreation}::boolean THEN claim.lead_id END,
+           CASE WHEN ${isCreation}::boolean THEN NULL ELSE claim.lead_id END,
            CASE WHEN ${unreadableTime}::boolean OR (${needsAttribution}::boolean AND claim.lead_id IS NULL)
                 THEN 'REVIEW' ELSE 'PENDING' END,
            CASE WHEN ${needsAttribution}::boolean AND claim.lead_id IS NULL THEN 'unattributed'
@@ -360,8 +371,13 @@ export async function processCalendarDelivery(
     // This delivery is settled; the others stay PENDING for the next replay.
     console.error(`[calendar-webhook:${requestId}] replay failed:`, error);
   }
-  // Unchanged: a concurrent copy of this delivery was settled first.
-  return settled === "unchanged" ? "duplicate" : settled;
+  const { rows: final } = await withRetry(() => sql`
+    SELECT state FROM calendar_webhook_deliveries WHERE id = ${delivery.id}
+  `);
+  if (final[0]?.state === "REVIEW") return "review";
+  if (final[0]?.state === "PENDING") return "pending";
+  // Unchanged: a concurrent request settled this delivery first.
+  return settled === "unchanged" ? "duplicate" : "applied";
 }
 
 /** Scheduled replay. Returns what is still open, for monitoring. */
