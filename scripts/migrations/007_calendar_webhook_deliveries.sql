@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS calendar_webhook_deliveries (
   lead_id INTEGER REFERENCES demo_requests(id) ON DELETE CASCADE,
   state TEXT NOT NULL DEFAULT 'PENDING' CHECK (state IN ('PENDING', 'APPLIED', 'REVIEW')),
   reason TEXT,
+  -- 'webhook', or the operator who entered a delivery Cal.com never landed.
+  recorded_by TEXT NOT NULL DEFAULT 'webhook',
+  -- Operator who settled a REVIEW delivery outside this system.
+  closed_by TEXT,
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

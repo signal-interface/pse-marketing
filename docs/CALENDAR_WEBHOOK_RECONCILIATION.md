@@ -9,14 +9,14 @@ from all of its stored deliveries, so arrival order does not matter.
 |---|---|---|
 | `APPLIED` | Counted in the lead's booking history and recorded in `lead_events`. The lead shows its next live booking even if it has several | None |
 | `PENDING` | Waiting for an earlier delivery, or interrupted | Replays on the next delivery and hourly (`/api/cron/calendar-replay`) |
-| `REVIEW` | Not attributable (`unattributed`), without a readable start time (`unreadable_time`), not permitted (`invalid_transition`), about a lead that has since moved on (`lead_progressed`), or would reopen a nurtured lead without a future time (`start_time_passed`) | Operator decides |
+| `REVIEW` | Not attributable (`unattributed`), without a readable start time (`unreadable_time`), not permitted (`invalid_transition`), about a lead that has since moved on (`lead_progressed`), or would reopen a nurtured lead without a future time (`start_time_passed`), or about a booking itself in review (`booking_in_review`) | Operator decides, see Repair |
 
 ## Daily check while bookings are open
 
 ```sql
 SELECT id, trigger_event, booking_uid, start_time, lead_id, state, reason, received_at
 FROM calendar_webhook_deliveries
-WHERE state <> 'APPLIED' ORDER BY received_at;
+WHERE state <> 'APPLIED' AND closed_by IS NULL ORDER BY received_at;
 ```
 
 Look each `booking_uid` up in Cal.com, which is the authority on whether the
@@ -37,10 +37,32 @@ Run weekly while bookings are open, and after any database incident or
    booking as cancelled; enter it that way, plus its replacement.
 2. `POSTGRES_URL_NON_POOLING=... node scripts/reconcile-calendar.mjs < bookings.txt`.
    It is read-only and exits non-zero on any difference.
-3. `MISSING` means a booking, reschedule or cancellation never arrived.
-   Redeliver it from Cal.com if that is offered; repeated deliveries are safe.
-   Otherwise handle the meeting from Cal.com directly. `CONFLICT` and `OPEN`
-   need the same manual look.
+3. `MISSING` means a booking, reschedule or cancellation never arrived. Enter it
+   with the matching repair below. `CONFLICT` and `OPEN` need a manual look
+   first.
+
+Save the first complete run, taken before discovery mode is enabled, as the
+starting point for later checks.
+
+## Repair
+
+Each repair adds or releases one ledger entry under your name. The hourly replay
+then settles the lead by the normal rules and records the same events a webhook
+would, marked with your name. Cal.com remains the authority for the values.
+
+```
+POSTGRES_URL_NON_POOLING=... node scripts/reconcile-calendar.mjs --by "<name>" <repair>
+```
+
+| Situation | Repair |
+|---|---|
+| Booking never recorded | `created <uid> <start ISO time> <lead id>` |
+| Reschedule never recorded | `rescheduled <old uid> <new uid> <start ISO time>` |
+| Cancellation never recorded | `cancelled <uid>` |
+| `REVIEW`, `unattributed`, and you know the lead | `attribute <delivery id> <lead id>` |
+| `REVIEW`, handled outside this system | `close <delivery id>` |
+
+Run the comparison again after the next full hour. It should be clean.
 
 Never edit `lead_status` by hand.
 
@@ -62,8 +84,10 @@ The hourly replay logs a `calendar-replay` warning with the open counts.
    accepted, the webhook on the discovery event has all three booking triggers
    active, an actual scheduled replay appears in the logs, and the replay route
    answers 401 without its secret. `reconcile-calendar.mjs` must run clean.
+   Confirm the 30-minute event has no webhook.
 6. Only then build with `PSE_BOOKING_MODE=discovery`. Changing the flag always
-   needs a new build.
+   needs a new build. Then make one internal test booking through the site,
+   reschedule it and cancel it, and confirm the lead and ledger after each step.
 
 The webhook is registered on the discovery event only. The 30-minute event has
 none, so its existing and future bookings are still tracked by hand in Cal.com.

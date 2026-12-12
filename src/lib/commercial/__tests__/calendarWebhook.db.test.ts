@@ -45,7 +45,7 @@ vi.mock("@vercel/postgres", () => {
 
 import { POST } from "@/app/api/webhooks/calendar/route";
 import { GET as runReplay } from "@/app/api/cron/calendar-replay/route";
-import { LEDGER_QUERY, reconcile } from "../../../../scripts/reconcile-calendar.mjs";
+import { LEDGER_QUERY, buildRepair, reconcile } from "../../../../scripts/reconcile-calendar.mjs";
 import { buildSchedulingUrl } from "@/lib/commercial/scheduling";
 
 const DISCOVERY = "https://cal.com/pse/pse-discovery-call";
@@ -594,5 +594,114 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
       uids.add(`${got.status} ${got.uid}`);
     }
     expect([...uids]).toEqual(["NURTURE D"]);
+  });
+
+  it.each(["DISCOVERY_COMPLETE", "QUALIFIED", "DISQUALIFIED"])(
+    "never moves a lead now %s for a booking it did not accept, in any order", async (status) => {
+      for (const order of permutations(["+X", "-X", "X>Y"])) {
+        for (const legacy of [null, "P"]) {
+          await h.pool.query("TRUNCATE demo_requests RESTART IDENTITY CASCADE");
+          const id = await addLead("adv@t.co", status);
+          await h.pool.query("UPDATE demo_requests SET calendar_event_id = $2 WHERE id = $1", [id, legacy]);
+          for (const step of order) {
+            await (step === "+X" ? created(id, "adv@t.co", "X") : step === "-X" ? cancelled("X") : moved("X", "Y"));
+          }
+          expect(await lead(id)).toEqual({ status, uid: legacy });
+          expect(await events(id)).toEqual([]);
+          expect((await deliveries()).every((d) => d.endsWith("REVIEW"))).toBe(true);
+        }
+      }
+    });
+
+  // The team changes the lead between random deliveries.
+  it("respects sales progress under random deliveries", async () => {
+    let seed = Number(process.env.CALENDAR_FUZZ_SEED ?? 20261211);
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return Math.floor((seed / 2147483648) * n);
+    };
+    const advanced = ["DISCOVERY_COMPLETE", "QUALIFIED", "DISQUALIFIED"];
+    const wrong: string[] = [];
+    for (let round = 0; round < Number(process.env.CALENDAR_FUZZ_ROUNDS ?? 60); round++) {
+      await h.pool.query("TRUNCATE demo_requests RESTART IDENTITY CASCADE");
+      const id = await addLead("team@t.co");
+      const uids = ["a", "b", "c", "d", "e"];
+      const log: string[] = [];
+      for (let n = 0; n < 9; n++) {
+        const [x, y] = [uids[rand(5)], uids[rand(5)]];
+        const before = await lead(id);
+        const roll = rand(5);
+        if (roll === 0) {
+          const to = [...advanced, "NURTURE", "QUESTIONNAIRE_COMPLETED"][rand(5)];
+          await h.pool.query("UPDATE demo_requests SET lead_status = $2 WHERE id = $1", [id, to]);
+          log.push(to);
+          continue;
+        }
+        if (roll <= 2) { log.push(`+${x}`); await created(id, "team@t.co", x); }
+        else if (roll === 3 && x !== y) { log.push(`${x}>${y}`); await moved(x, y); }
+        else { log.push(`-${x}`); await cancelled(x); }
+        const after = await lead(id);
+        if (advanced.includes(before.status) && (after.status !== before.status || after.uid !== before.uid)) {
+          wrong.push(`${log.join(" ")}: ${before.status} ${before.uid} => ${after.status} ${after.uid}`);
+        }
+        if (after.status === "MEETING_SCHEDULED") {
+          const { rows } = await h.pool.query(
+            `SELECT 1 FROM calendar_webhook_deliveries WHERE booking_uid = $1 AND state = 'APPLIED'
+             AND trigger_event <> 'BOOKING_CANCELLED'`, [after.uid]);
+          const { rows: over } = await h.pool.query(
+            `SELECT 1 FROM calendar_webhook_deliveries WHERE state = 'APPLIED' AND (
+               (trigger_event = 'BOOKING_CANCELLED' AND booking_uid = $1) OR previous_booking_uid = $1)`, [after.uid]);
+          if (!rows.length || over.length) wrong.push(`${log.join(" ")}: scheduled on ${after.uid}, accepted=${rows.length} over=${over.length}`);
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
+  }, 600_000);
+
+  it("repairs lost deliveries through the ledger, attributed to the operator", async () => {
+    vi.stubEnv("CRON_SECRET", "cron-test");
+    const id = await addLead("fix@t.co");
+    const repair = async (args: string[]) => {
+      const { text, values } = buildRepair(args, "Tom Rivera");
+      const { rowCount } = await h.pool.query(text, values);
+      await h.pool.query("UPDATE calendar_webhook_deliveries SET updated_at = NOW() - INTERVAL '5 minutes' WHERE state = 'PENDING'");
+      await cron("Bearer cron-test");
+      return rowCount;
+    };
+    expect(await repair(["created", "A", FUTURE, String(id)])).toBe(1);
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "A" });
+    expect(await repair(["rescheduled", "A", "B", FUTURE])).toBe(1);
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "B" });
+    expect(await repair(["cancelled", "B"])).toBe(1);
+    expect(await lead(id)).toEqual({ status: "NURTURE", uid: "B" });
+    expect(await repair(["cancelled", "B"])).toBe(0);
+    expect(await cancelled("B")).toMatchObject({ duplicate: true });
+    const { rows } = await h.pool.query(
+      "SELECT DISTINCT metadata->>'recordedBy' AS by FROM lead_events WHERE event_type LIKE 'MEETING_%'");
+    expect(rows).toEqual([{ by: "Tom Rivera" }]);
+  });
+
+  it("lets an operator attribute or close a delivery held for review", async () => {
+    vi.stubEnv("CRON_SECRET", "cron-test");
+    const id = await addLead("own@t.co");
+    await send("BOOKING_CREATED", { uid: "U", attendees: [{ email: "own@t.co" }], metadata: {} });
+    await send("BOOKING_CREATED", { uid: "V", attendees: [{ email: "x@t.co" }], metadata: {} });
+    const { rows } = await h.pool.query("SELECT id FROM calendar_webhook_deliveries ORDER BY id");
+    for (const args of [["attribute", String(rows[0].id), String(id)], ["close", String(rows[1].id)]]) {
+      const { text, values } = buildRepair(args, "Tom Rivera");
+      expect((await h.pool.query(text, values)).rowCount).toBe(1);
+    }
+    await h.pool.query("UPDATE calendar_webhook_deliveries SET updated_at = NOW() - INTERVAL '5 minutes'");
+    expect(await (await cron("Bearer cron-test")).json()).toEqual({ ok: true, pending: 0, review: 0 });
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "U" });
+    expect(reconcile("U active", await ledger())).toEqual([]);
+  });
+
+  it("rejects malformed repairs", () => {
+    for (const bad of [[], ["created", "A"], ["created", "A", "soon", "1"], ["created", "A", FUTURE, "x"],
+      ["rescheduled", "A", "A", FUTURE], ["cancelled"], ["cancelled", "A", "B"], ["close", "x"], ["drop", "A"]]) {
+      expect(() => buildRepair(bad, "Tom Rivera")).toThrow();
+    }
+    expect(() => buildRepair(["cancelled", "A"], " ")).toThrow();
   });
 });

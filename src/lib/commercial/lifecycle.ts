@@ -286,6 +286,7 @@ interface LedgerRow {
   start_time: string | null;
   end_time: string | null;
   state: "PENDING" | "APPLIED" | "REVIEW";
+  recorded_by: string;
 }
 
 const BOOKING_EVENTS = {
@@ -299,6 +300,8 @@ const isFuture = (time: string | null): boolean => Date.parse(time ?? "") > Date
 interface BookingOutcome {
   /** Deliveries that belong to a known booking of this lead. */
   connected: Set<string>;
+  /** New deliveries about a booking that was itself never accepted. */
+  held: Set<string>;
   status: LeadStatus;
   bookingUid: string | null;
   /** Set when the new deliveries need an operator; nothing else changes then. */
@@ -338,9 +341,22 @@ export function deriveBookingOutcome(
       replaced.add(r.previous_booking_uid);
     }
   }
-  const isNew = (r: LedgerRow) => r.state === "PENDING";
+  // Whatever happens to a booking held for review stays in review with it.
+  const isBooking = (r: LedgerRow) => r.trigger_event !== "BOOKING_CANCELLED";
+  const held = new Set<string>();
+  for (let size = -1; size !== held.size; ) {
+    size = held.size;
+    const accepted = new Set(linked.filter((r) => isBooking(r) && r.state !== "REVIEW" && !held.has(r.id)).map((r) => r.booking_uid));
+    if (currentUid) accepted.add(currentUid);
+    const refused = new Set(linked.filter((r) => isBooking(r) && !accepted.has(r.booking_uid)).map((r) => r.booking_uid));
+    for (const r of linked) {
+      const about = isBooking(r) ? r.previous_booking_uid : r.booking_uid;
+      if (r.state === "PENDING" && about && refused.has(about)) held.add(r.id);
+    }
+  }
+  const isNew = (r: LedgerRow) => r.state === "PENDING" && !held.has(r.id);
   const bookings = linked
-    .filter((r) => r.trigger_event !== "BOOKING_CANCELLED" && r.state !== "REVIEW")
+    .filter((r) => isBooking(r) && r.state !== "REVIEW" && !held.has(r.id))
     .sort((a, b) => Date.parse(a.start_time ?? "") - Date.parse(b.start_time ?? "") || (a.booking_uid < b.booking_uid ? -1 : 1));
   const live = bookings.filter((r) => !ended.has(r.booking_uid));
   // Chosen by meeting time, never by arrival: the next meeting, else the latest.
@@ -348,9 +364,9 @@ export function deriveBookingOutcome(
     (from_.find((r) => isFuture(r.start_time)) ?? from_.at(-1))?.booking_uid ?? null;
   const lastKnown = pick(live) ?? bookings.filter((r) => !replaced.has(r.booking_uid)).at(-1)?.booking_uid ?? currentUid;
   const result = (status: LeadStatus, bookingUid: string | null): BookingOutcome =>
-    ({ connected, status, bookingUid, review: null });
+    ({ connected, held, status, bookingUid, review: null });
   const review = (reason: string): BookingOutcome =>
-    ({ connected, status: from, bookingUid: currentUid, review: reason });
+    ({ connected, held, status: from, bookingUid: currentUid, review: reason });
 
   if (from === "MEETING_SCHEDULED") {
     if (currentUid && !ended.has(currentUid)) {
@@ -369,14 +385,13 @@ export function deriveBookingOutcome(
     return fresh.some((r) => isFuture(r.start_time))
       ? result("MEETING_SCHEDULED", pick(live)) : review("start_time_passed");
   }
-  // Any other stage: a new booking may start a meeting, but a late change to
-  // an old meeting must not undo later sales progress.
-  const hasNewBooking = linked.some((r) => isNew(r) && r.trigger_event === "BOOKING_CREATED");
-  const hadMeeting = linked.some((r) => r.state === "APPLIED");
-  if (hadMeeting && !hasNewBooking) return review("lead_progressed");
+  // Any other stage: only a new booking, from a stage that permits a meeting,
+  // may move the lead. Late changes to old meetings must not undo progress.
+  if (!linked.some(isNew)) return result(from, currentUid);
+  if (!canTransition(from, "MEETING_SCHEDULED")) return review("invalid_transition");
+  if (!linked.some((r) => isNew(r) && r.trigger_event === "BOOKING_CREATED")) return review("lead_progressed");
   const next = pick(live);
-  const to: LeadStatus = next ? "MEETING_SCHEDULED" : "NURTURE";
-  return canTransition(from, to) ? result(to, next ?? lastKnown) : review("invalid_transition");
+  return next ? result("MEETING_SCHEDULED", next) : result("NURTURE", lastKnown);
 }
 
 export type SettleResult = "applied" | "unchanged" | "pending" | "review";
@@ -414,7 +429,7 @@ export async function settleLeadBookings(leadId: number, ctx: EventContext): Pro
     }
 
     const { rows } = await client.sql`
-      SELECT id, trigger_event, delivery_key, booking_uid, previous_booking_uid, start_time, end_time, state
+      SELECT id, trigger_event, delivery_key, booking_uid, previous_booking_uid, start_time, end_time, state, recorded_by
       FROM calendar_webhook_deliveries WHERE lead_id = ${leadId} ORDER BY id
     `;
     const ledger = (rows as unknown as LedgerRow[]).map((r) => ({ ...r, id: String(r.id) }));
@@ -426,14 +441,17 @@ export async function settleLeadBookings(leadId: number, ctx: EventContext): Pro
       return waiting ? "pending" : "unchanged";
     }
 
+    const reviewReason = (r: LedgerRow) => outcome.review ?? (outcome.held.has(r.id) ? "booking_in_review" : null);
     for (const r of fresh) {
-      if (outcome.review === null) {
+      const reason = reviewReason(r);
+      if (reason === null) {
         const externalId = r.delivery_key.slice(r.trigger_event.length + 1);
         const metadata = {
           bookingUid: r.booking_uid,
           previousBookingUid: r.previous_booking_uid ?? undefined,
           startTime: r.start_time ?? undefined,
           endTime: r.end_time ?? undefined,
+          recordedBy: r.recorded_by === "webhook" ? undefined : r.recorded_by,
         };
         await client.sql`
           INSERT INTO lead_events
@@ -446,7 +464,7 @@ export async function settleLeadBookings(leadId: number, ctx: EventContext): Pro
       }
       await client.sql`
         UPDATE calendar_webhook_deliveries
-        SET state = ${outcome.review === null ? "APPLIED" : "REVIEW"}, reason = ${outcome.review}, updated_at = NOW()
+        SET state = ${reason === null ? "APPLIED" : "REVIEW"}, reason = ${reason}, updated_at = NOW()
         WHERE id = ${r.id}
       `;
     }
@@ -481,7 +499,7 @@ export async function settleLeadBookings(leadId: number, ctx: EventContext): Pro
       `;
     }
     await client.sql`COMMIT`;
-    return outcome.review === null ? "applied" : "review";
+    return fresh.some((r) => reviewReason(r) === null) ? "applied" : "review";
   } catch (err) {
     try { await client.sql`ROLLBACK`; } catch { /* retain original error */ }
     throw err;

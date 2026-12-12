@@ -371,7 +371,7 @@ export async function replayCalendarDeliveries(
   await withRetry(() => replayPending(requestId));
   const { rows } = await sql`
     SELECT state, COUNT(id)::int AS n FROM calendar_webhook_deliveries
-    WHERE state <> 'APPLIED' GROUP BY state
+    WHERE state <> 'APPLIED' AND closed_by IS NULL GROUP BY state
   `;
   const count = (state: string) => (rows.find((r) => r.state === state)?.n as number) ?? 0;
   return { pending: count("PENDING"), review: count("REVIEW") };
