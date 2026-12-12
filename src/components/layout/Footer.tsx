@@ -1,9 +1,10 @@
+import { bookingCta } from "@/lib/bookingMode";
 import Link from "next/link";
 import { SITE, SOCIAL } from "@/lib/constants";
 import { TRUST_LAYER_ENABLED } from "@/lib/flags";
 import FooterLegalLinks from "./FooterLegalLinks";
 
-export default function Footer({ bookingLabel = "Request a Demo" }: { bookingLabel?: string } = {}) {
+export default function Footer({ bookingLabel = bookingCta() }: { bookingLabel?: string } = {}) {
   return (
     <footer className="px-8 pt-14 pb-8 bg-navy text-steel-muted">
       <div className="max-w-[1200px] mx-auto">

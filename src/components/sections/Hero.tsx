@@ -1,7 +1,8 @@
+import { bookingCta } from "@/lib/bookingMode";
 import { ArrowRight } from "lucide-react";
 import DashboardPreview from "./DashboardPreview";
 
-export default function Hero({ bookingLabel = "Request a Demo" }: { bookingLabel?: string } = {}) {
+export default function Hero({ bookingLabel = bookingCta() }: { bookingLabel?: string } = {}) {
   return (
     <section className="pt-[140px] pb-20 px-8 bg-gradient-to-b from-ice to-white relative overflow-hidden">
       {/* Subtle background gradients */}

@@ -1,5 +1,6 @@
 "use client";
 
+import { bookingCta } from "@/lib/bookingMode";
 import { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { Menu, X } from "lucide-react";
@@ -8,7 +9,7 @@ import { nextInFocusCycle, visibleFocusables } from "@/lib/ui/focusCycle";
 
 export const MOBILE_MENU_ID = "mobile-navigation-menu";
 
-export default function Navbar({ bookingLabel = "Request a Demo" }: { bookingLabel?: string } = {}) {
+export default function Navbar({ bookingLabel = bookingCta() }: { bookingLabel?: string } = {}) {
   // menuOpen must remain the first useState call (see investorLinks test).
   const [menuOpen, setMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);

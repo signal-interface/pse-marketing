@@ -37,6 +37,9 @@ const clientSql = vi.fn(
     if (state.failOn && text.includes(state.failOn)) {
       throw new Error(`forced failure on: ${state.failOn}`);
     }
+    if (text.startsWith("SELECT id FROM lead_events")) {
+      return { rows: state.duplicateCalendarEvent ? [{ id: 1 }] : [] };
+    }
     if (text.startsWith("SELECT")) return { rows: state.selectRows };
     if (state.duplicateCalendarEvent && text.includes("ON CONFLICT (event_type, external_id)")) return { rows: [] };
     if (text.startsWith("INSERT") && text.includes("RETURNING id")) {

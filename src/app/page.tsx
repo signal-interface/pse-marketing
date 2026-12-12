@@ -1,3 +1,4 @@
+import { bookingCta, isDiscoveryMode } from "@/lib/bookingMode";
 import Navbar from "@/components/layout/Navbar";
 import Footer from "@/components/layout/Footer";
 import Hero from "@/components/sections/Hero";
@@ -11,8 +12,8 @@ import InvestorInterest from "@/components/sections/InvestorInterest";
 import DemoRequestForm from "@/components/forms/DemoRequestForm";
 
 export default function Home() {
-  const discoveryOnly = process.env.PSE_BOOKING_MODE === "discovery";
-  const bookingLabel = discoveryOnly ? "Request a Discovery Call" : undefined;
+  const discoveryOnly = isDiscoveryMode();
+  const bookingLabel = bookingCta();
   return (
     <div>
       <Navbar bookingLabel={bookingLabel} />

@@ -1,0 +1,286 @@
+// Runs the real webhook route, lifecycle SQL and migrations against a real
+// PostgreSQL. Needs TEST_DATABASE_URL pointing at a disposable local database
+// named pse_marketing_test; CI provides one and fails if it is missing.
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import crypto from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
+import { NextRequest } from "next/server";
+import { Pool } from "pg";
+
+const url = process.env.TEST_DATABASE_URL;
+if (process.env.CI && !url) throw new Error("TEST_DATABASE_URL is required in CI");
+
+const h = vi.hoisted(() => ({
+  pool: null as unknown as import("pg").Pool,
+  failOnce: [] as string[],
+}));
+
+vi.mock("@vercel/postgres", () => {
+  type Q = { query: (text: string, values?: unknown[]) => Promise<unknown> };
+  const tag = (q: () => Q) => async (s: TemplateStringsArray, ...v: unknown[]) => {
+    const text = s.reduce((a, part, i) => a + (i ? `$${i}` : "") + part, "");
+    const hit = h.failOnce.findIndex((needle) => text.includes(needle));
+    if (hit >= 0) {
+      h.failOnce.splice(hit, 1);
+      throw new Error("simulated connection loss");
+    }
+    return q().query(text, v);
+  };
+  return {
+    sql: tag(() => h.pool as unknown as Q),
+    db: {
+      connect: async () => {
+        const c = await h.pool.connect();
+        return {
+          sql: tag(() => c as unknown as Q),
+          query: c.query.bind(c),
+          release: () => c.release(),
+        };
+      },
+    },
+  };
+});
+
+import { POST } from "@/app/api/webhooks/calendar/route";
+import { buildSchedulingUrl } from "@/lib/commercial/scheduling";
+
+const DISCOVERY = "https://cal.com/pse/pse-discovery-call";
+const DEMO = "https://cal.com/pse/pse-sales-demo";
+const FUTURE = "2099-01-05T15:00:00Z";
+
+async function addLead(email: string, status = "NEW"): Promise<number> {
+  const { rows } = await h.pool.query(
+    "INSERT INTO demo_requests (name, email, lead_status) VALUES ('T', $1, $2) RETURNING id",
+    [email, status]
+  );
+  return rows[0].id;
+}
+const refFor = (id: number, email: string) =>
+  new URL(buildSchedulingUrl({ id, email })!).searchParams.get("metadata[leadRef]")!;
+async function lead(id: number) {
+  const { rows } = await h.pool.query(
+    "SELECT lead_status AS status, calendar_event_id AS uid FROM demo_requests WHERE id = $1", [id]
+  );
+  return rows[0];
+}
+async function events(id: number): Promise<string[]> {
+  const { rows } = await h.pool.query(
+    "SELECT event_type FROM lead_events WHERE lead_id = $1 ORDER BY id", [id]
+  );
+  return rows.map((r) => r.event_type);
+}
+async function deliveries(): Promise<string[]> {
+  const { rows } = await h.pool.query(
+    "SELECT trigger_event, booking_uid, state FROM calendar_webhook_deliveries ORDER BY id"
+  );
+  return rows.map((r) => `${r.trigger_event.replace("BOOKING_", "")} ${r.booking_uid} ${r.state}`);
+}
+async function send(trigger: string, payload: Record<string, unknown>) {
+  const raw = JSON.stringify({
+    triggerEvent: trigger,
+    payload: { type: "pse-discovery-call", startTime: FUTURE, endTime: FUTURE, ...payload },
+  });
+  const res = await POST(new NextRequest("http://localhost/api/webhooks/calendar", {
+    method: "POST",
+    body: raw,
+    headers: {
+      "x-cal-signature-256": crypto.createHmac("sha256", "hook-test").update(raw).digest("hex"),
+    },
+  }));
+  return { status: res.status, ...(await res.json()) };
+}
+const created = (id: number, email: string, uid: string) =>
+  send("BOOKING_CREATED", { uid, attendees: [{ email }], metadata: { leadRef: refFor(id, email) } });
+const moved = (from: string, to: string, startTime = FUTURE) =>
+  send("BOOKING_RESCHEDULED", { uid: to, rescheduleUid: from, startTime });
+const cancelled = (uid: string) => send("BOOKING_CANCELLED", { uid });
+
+const BOOKED = { received: true, handled: true, status: 200 };
+
+describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
+  beforeAll(async () => {
+    const target = new URL(url!);
+    if (target.pathname !== "/pse_marketing_test" ||
+        !["localhost", "127.0.0.1"].includes(target.hostname)) {
+      throw new Error("Refusing to run: TEST_DATABASE_URL must be a local pse_marketing_test database");
+    }
+    h.pool = new Pool({ connectionString: url, max: 12 });
+    await h.pool.query("DROP SCHEMA public CASCADE; CREATE SCHEMA public");
+    const dir = path.resolve(process.cwd(), "scripts/migrations");
+    for (const file of readdirSync(dir).filter((f) => f.endsWith(".sql")).sort()) {
+      await h.pool.query(readFileSync(path.join(dir, file), "utf8"));
+    }
+  });
+  afterAll(async () => { await h.pool?.end(); });
+  beforeEach(async () => {
+    h.failOnce = [];
+    vi.stubEnv("CALCOM_WEBHOOK_SECRET", "hook-test");
+    vi.stubEnv("LINK_SIGNING_SECRET", "link-test");
+    vi.stubEnv("PSE_BOOKING_MODE", "discovery");
+    vi.stubEnv("CALCOM_DISCOVERY_EVENT_URL", DISCOVERY);
+    vi.stubEnv("CALCOM_EVENT_URL", DEMO);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await h.pool.query("TRUNCATE demo_requests RESTART IDENTITY CASCADE");
+    await h.pool.query("TRUNCATE calendar_webhook_deliveries RESTART IDENTITY");
+  });
+
+  it("books, reschedules, cancels and rebooks the signed lead only", async () => {
+    const other = await addLead("a@t.co");
+    const id = await addLead("a@t.co");
+    expect(await created(id, "a@t.co", "A")).toEqual(BOOKED);
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "A" });
+    expect(await moved("A", "B")).toEqual(BOOKED);
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "B" });
+    expect(await cancelled("B")).toEqual(BOOKED);
+    expect(await lead(id)).toEqual({ status: "NURTURE", uid: "B" });
+    expect(await created(id, "a@t.co", "C")).toEqual(BOOKED);
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "C" });
+    expect(await lead(other)).toEqual({ status: "NEW", uid: null });
+  });
+
+  // Every arrival order of one booking's life must end in the same state.
+  const steps: Record<string, (id: number) => Promise<unknown>> = {
+    create: (id) => created(id, "o@t.co", "A"),
+    move: () => moved("A", "B"),
+    cancel: () => cancelled("B"),
+  };
+  it.each([
+    ["create", "move", "cancel"], ["create", "cancel", "move"],
+    ["move", "create", "cancel"], ["move", "cancel", "create"],
+    ["cancel", "create", "move"], ["cancel", "move", "create"],
+  ])("converges when deliveries arrive as %s, %s, %s", async (...order) => {
+    const id = await addLead("o@t.co");
+    for (const step of order) await steps[step](id);
+    expect(await lead(id)).toEqual({ status: "NURTURE", uid: "B" });
+    expect((await events(id)).filter((e) => e.startsWith("MEETING_")).sort())
+      .toEqual(["MEETING_BOOKED", "MEETING_CANCELLED", "MEETING_RESCHEDULED"]);
+    expect((await deliveries()).every((d) => d.endsWith("APPLIED"))).toBe(true);
+  });
+
+  it("converges when the whole booking life arrives concurrently", async () => {
+    for (let round = 0; round < 15; round++) {
+      const email = `r${round}@t.co`;
+      const id = await addLead(email);
+      await Promise.all([
+        cancelled(`B${round}`), moved(`A${round}`, `B${round}`), created(id, email, `A${round}`),
+      ]);
+      expect(await lead(id)).toEqual({ status: "NURTURE", uid: `B${round}` });
+    }
+  });
+
+  it("records ten concurrent copies of one delivery once", async () => {
+    const id = await addLead("c@t.co");
+    const all = await Promise.all(Array.from({ length: 10 }, () => created(id, "c@t.co", "A")));
+    expect(all.filter((r) => r.handled)).toHaveLength(1);
+    expect(all.filter((r) => r.duplicate)).toHaveLength(9);
+    expect(await events(id)).toEqual(["MEETING_BOOKED", "STATUS_TRANSITIONED"]);
+  });
+
+  it("acknowledges a late copy of the original booking as a duplicate after a reschedule", async () => {
+    const id = await addLead("d@t.co");
+    await created(id, "d@t.co", "A");
+    await moved("A", "B");
+    expect(await created(id, "d@t.co", "A")).toMatchObject({ status: 200, duplicate: true });
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "B" });
+  });
+
+  it("absorbs a single transient database failure within the request", async () => {
+    const id = await addLead("t@t.co");
+    h.failOnce = ["UPDATE demo_requests"];
+    expect(await created(id, "t@t.co", "A")).toEqual(BOOKED);
+    expect(await events(id)).toEqual(["MEETING_BOOKED", "STATUS_TRANSITIONED"]);
+  });
+
+  it("recovers a captured booking on a later delivery when the provider never retries", async () => {
+    const id = await addLead("f@t.co");
+    const other = await addLead("g@t.co");
+    h.failOnce = Array(3).fill("UPDATE demo_requests");
+    expect((await created(id, "f@t.co", "A")).status).toBe(500);
+    expect(await lead(id)).toEqual({ status: "NEW", uid: null });
+    expect(await events(id)).toEqual([]);
+    expect(await deliveries()).toEqual(["CREATED A PENDING"]);
+    await h.pool.query(
+      "UPDATE calendar_webhook_deliveries SET updated_at = NOW() - INTERVAL '5 minutes'");
+    expect(await created(other, "g@t.co", "Z")).toEqual(BOOKED);
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "A" });
+    expect(await deliveries()).toEqual(["CREATED A APPLIED", "CREATED Z APPLIED"]);
+  });
+
+  it("holds a second booking and applies it when the first is cancelled", async () => {
+    const id = await addLead("s@t.co");
+    await created(id, "s@t.co", "A");
+    expect(await created(id, "s@t.co", "C")).toMatchObject({ handled: false });
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "A" });
+    await cancelled("A");
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "C" });
+  });
+
+  it("does not revive a held booking whose time has passed", async () => {
+    const id = await addLead("p@t.co");
+    await created(id, "p@t.co", "A");
+    await send("BOOKING_CREATED", { uid: "C", startTime: "2020-01-01T00:00:00Z",
+      attendees: [{ email: "p@t.co" }], metadata: { leadRef: refFor(id, "p@t.co") } });
+    await cancelled("A");
+    expect(await lead(id)).toEqual({ status: "NURTURE", uid: "A" });
+  });
+
+  it("never matches a supplied bad reference by email, now or on replay", async () => {
+    const id = await addLead("v@t.co");
+    const bad = ["", " ", `${id}.${"0".repeat(32)}`, null, 1, {}, [], refFor(9999, "v@t.co")];
+    for (const [i, leadRef] of bad.entries()) {
+      expect(await send("BOOKING_CREATED", {
+        uid: `x${i}`, attendees: [{ email: "v@t.co" }], metadata: { leadRef },
+      })).toEqual({ received: true, handled: false, status: 200 });
+    }
+    expect(await send("BOOKING_CREATED", {
+      uid: "fwd", attendees: [{ email: "else@t.co" }], metadata: { leadRef: refFor(id, "v@t.co") },
+    })).toMatchObject({ handled: false });
+    expect(await lead(id)).toEqual({ status: "NEW", uid: null });
+    await created(id, "v@t.co", "A");
+    await send("BOOKING_CANCELLED", { uid: "A", metadata: { leadRef: "forged" } });
+    await moved("Q", "R");
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "A" });
+    expect(await events(id)).toEqual(["MEETING_BOOKED", "STATUS_TRANSITIONED"]);
+  });
+
+  it("requires a signed reference on the discovery event, and keeps it for review", async () => {
+    const id = await addLead("u@t.co");
+    for (const type of ["pse-discovery-call", undefined, "something-else"]) {
+      expect(await send("BOOKING_CREATED", {
+        uid: `u-${type}`, type, attendees: [{ email: "u@t.co" }], metadata: {},
+      })).toMatchObject({ handled: false });
+    }
+    expect(await lead(id)).toEqual({ status: "NEW", uid: null });
+    expect((await deliveries()).every((d) => d.endsWith("REVIEW"))).toBe(true);
+  });
+
+  it("still attributes an unsigned booking of the 30-minute event by its unique email", async () => {
+    const id = await addLead("l@t.co");
+    expect(await send("BOOKING_CREATED", {
+      uid: "L", type: "pse-sales-demo", attendees: [{ email: "L@t.co" }], metadata: {},
+    })).toEqual(BOOKED);
+    expect(await lead(id)).toEqual({ status: "MEETING_SCHEDULED", uid: "L" });
+  });
+
+  it("keeps an ambiguous unsigned 30-minute booking for review instead of guessing or losing it", async () => {
+    vi.stubEnv("PSE_BOOKING_MODE", "");
+    vi.stubEnv("CALCOM_DISCOVERY_EVENT_URL", "");
+    const a = await addLead("m@t.co");
+    const b = await addLead("m@t.co");
+    expect(await send("BOOKING_CREATED", {
+      uid: "M", type: "pse-sales-demo", attendees: [{ email: "m@t.co" }], metadata: {},
+    })).toMatchObject({ handled: false });
+    expect([await lead(a), await lead(b)]).toEqual([{ status: "NEW", uid: null }, { status: "NEW", uid: null }]);
+    expect(await deliveries()).toEqual(["CREATED M REVIEW"]);
+  });
+
+  it("stores no attendee data in the delivery record", async () => {
+    const id = await addLead("secret-person@t.co");
+    await created(id, "secret-person@t.co", "A");
+    const { rows } = await h.pool.query("SELECT * FROM calendar_webhook_deliveries");
+    expect(JSON.stringify(rows)).not.toContain("secret-person");
+    expect(JSON.stringify(rows)).not.toContain(refFor(id, "secret-person@t.co"));
+  });
+});

@@ -9,19 +9,18 @@
 //   BOOKING_CANCELLED   → MEETING_CANCELLED event,
 //                         transition MEETING_SCHEDULED → NURTURE
 //
-// Failure posture: unresolvable leads and duplicate deliveries return
-// 200 so Cal.com stops retrying; only signature failures return 401 and
-// malformed payloads 400. Stored data: booking uid, meeting times,
-// status — nothing else.
+// Every verified delivery is recorded in calendar_webhook_deliveries before
+// it is applied, because Cal.com guarantees neither order nor redelivery.
+// Only signature failures return 401, malformed payloads 400 and database
+// failures 500. Stored data: booking uids, meeting times, status. Runbook:
+// docs/CALENDAR_WEBHOOK_RECONCILIATION.md
 
 import { NextRequest, NextResponse } from "next/server";
 import {
   verifyCalcomSignature,
   parseCalcomEvent,
-  externalIdFor,
-  resolveBookingLead,
+  processCalendarDelivery,
 } from "@/lib/commercial/scheduling";
-import { applyCalendarEvent } from "@/lib/commercial/lifecycle";
 
 export async function POST(request: NextRequest) {
   const requestId = crypto.randomUUID();
@@ -46,53 +45,22 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ received: true, handled: false });
     }
 
-    const leadId = await resolveBookingLead(event);
-    if (leadId === null) {
+    const result = await processCalendarDelivery(event, requestId);
+    if (result === "duplicate") {
+      return NextResponse.json({ received: true, duplicate: true });
+    }
+    if (result !== "applied") {
+      // Stored, not lost: PENDING replays automatically, REVIEW needs an operator.
       console.warn(
-        `[calendar-webhook:${requestId}] unresolvable booking ${event.bookingUid} (${event.trigger})`
+        `[calendar-webhook:${requestId}] ${result} booking ${event.bookingUid} (${event.trigger})`
       );
       return NextResponse.json({ received: true, handled: false });
-    }
-
-    const ctx = {
-      actorType: "CALENDAR_PROVIDER" as const,
-      source: "api/webhooks/calendar",
-      requestId,
-      externalId: externalIdFor(event),
-      metadata: {
-        bookingUid: event.bookingUid,
-        previousBookingUid: event.previousBookingUid,
-        startTime: event.startTime,
-        endTime: event.endTime,
-      },
-    };
-
-    const eventType =
-      event.trigger === "BOOKING_CREATED"
-        ? ("MEETING_BOOKED" as const)
-        : event.trigger === "BOOKING_RESCHEDULED"
-          ? ("MEETING_RESCHEDULED" as const)
-          : ("MEETING_CANCELLED" as const);
-
-    // Booking event, calendar reference and any status transition commit in
-    // one DB transaction. A failed write cannot poison subsequent retries.
-    const applied = await applyCalendarEvent(
-      leadId, eventType, event.bookingUid, externalIdFor(event), ctx,
-      event.previousBookingUid
-    );
-    if (!applied.ok) {
-      console.warn(`[calendar-webhook:${requestId}] reconciliation required: ${applied.reason}`);
-      // Invalid transitions / stale booking are not automatically recoverable.
-      // Acknowledge but leave explicitly unresolved for operator follow-up.
-      return NextResponse.json({ received: true, handled: false });
-    }
-    if (applied.duplicate) {
-      return NextResponse.json({ received: true, duplicate: true });
     }
     return NextResponse.json({ received: true, handled: true });
   } catch (error) {
     console.error(`[calendar-webhook:${requestId}] error:`, error);
-    // 500 requests provider retry. The transactional handler is idempotent.
+    // Reported as failed delivery in Cal.com. If the delivery was recorded it
+    // is replayed later; a redelivery is also safe.
     return NextResponse.json({ error: "server_error" }, { status: 500 });
   }
 }

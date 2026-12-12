@@ -33,6 +33,7 @@ vi.mock("resend", () => ({
   },
 }));
 
+import { signLeadRef } from "@/lib/commercial/links";
 import { POST } from "../route";
 
 const VALID_BODY = {
@@ -350,13 +351,16 @@ describe("temporary PSE discovery-first intake", () => {
     vi.stubEnv("LINK_SIGNING_SECRET", "synthetic-only-test-key");
   });
   it("returns the discovery link and sends the same CTA without a demo or video", async () => {
+    // Real signer: a malformed link must fail here, not only in production.
+    const links = await vi.importActual<typeof import("@/lib/commercial/links")>("@/lib/commercial/links");
+    vi.mocked(signLeadRef).mockImplementationOnce(links.signLeadRef);
     const response = await POST(makeRequest(VALID_BODY));
     const body = await response.json();
     expect(response.status).toBe(200);
     expect(body.discoveryOnly).toBe(true);
     const url = new URL(body.schedulingUrl);
     expect(url.origin + url.pathname).toBe(discovery);
-    expect(url.searchParams.get("metadata[leadRef]")).toBe("42.abc");
+    expect(links.verifyLeadRef(url.searchParams.get("metadata[leadRef]")!)).toBe(42);
     expect(mockSend).toHaveBeenCalledTimes(2);
     expect(mockTransition).not.toHaveBeenCalled();
     const html = mockSend.mock.calls[1][0].html;

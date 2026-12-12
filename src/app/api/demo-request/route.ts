@@ -14,6 +14,7 @@
 //   classifications, or internal identifiers.
 // - Schema is migration-managed (scripts/migrate.mjs) — no DDL here.
 
+import { isDiscoveryMode } from "@/lib/bookingMode";
 import { NextRequest, NextResponse } from "next/server";
 import { Resend } from "resend";
 import {
@@ -132,7 +133,7 @@ function journeyVideoUrl(leadId: number): string | undefined {
 }
 
 export async function POST(request: NextRequest) {
-  const discoveryOnly = process.env.PSE_BOOKING_MODE === "discovery";
+  const discoveryOnly = isDiscoveryMode();
   const successBody = discoveryOnly ? { ...GENERIC_SUCCESS, discoveryOnly: true } : GENERIC_SUCCESS;
   const requestId = crypto.randomUUID();
 

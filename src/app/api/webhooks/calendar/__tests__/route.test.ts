@@ -6,14 +6,25 @@ import { NextRequest } from "next/server";
 // Mocks
 // ---------------------------------------------------------------------------
 
-const state: { poolRows: Record<string, unknown>[][]; calls: string[] } = {
-  poolRows: [],
-  calls: [],
-};
+// Lead lookups only. Ordering, replay and recovery are covered against a real
+// database in calendarWebhook.db.test.ts.
+const state: {
+  poolRows: Record<string, unknown>[][];
+  calls: string[];
+  captured: unknown[][];
+} = { poolRows: [], calls: [], captured: [] };
 
 vi.mock("@vercel/postgres", () => ({
-  sql: async (strings: TemplateStringsArray) => {
+  sql: async (strings: TemplateStringsArray, ...v: unknown[]) => {
     const text = strings.join("$").replace(/\s+/g, " ").trim();
+    if (text.startsWith("INSERT INTO calendar_webhook_deliveries")) {
+      state.captured.push(v);
+      return { rows: [{
+        id: 1, delivery_key: v[0], trigger_event: v[1], booking_uid: v[2],
+        previous_booking_uid: v[3], start_time: v[4], end_time: v[5], lead_id: v[6], state: v[7],
+      }] };
+    }
+    if (text.includes("calendar_webhook_deliveries")) return { rows: [] };
     state.calls.push(text);
     return { rows: state.poolRows.shift() ?? [] };
   },
@@ -69,6 +80,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   state.poolRows = [];
   state.calls = [];
+  state.captured = [];
   process.env.CALCOM_WEBHOOK_SECRET = WEBHOOK_SECRET;
   process.env.CALCOM_EVENT_URL = "https://cal.com/pse/discovery";
   process.env.LINK_SIGNING_SECRET = LINK_SECRET;
@@ -310,11 +322,12 @@ describe("POST /api/webhooks/calendar", () => {
     expect(await res.json()).toEqual({ received: true, handled: false });
   });
 
-  it("returns 500 on transaction failure so the provider can retry", async () => {
+  it("returns 500 when the database stays down, with the delivery already recorded", async () => {
     state.poolRows = [[{ id: 7 }]];
-    mockApply.mockRejectedValueOnce(new Error("db disconnected"));
+    mockApply.mockRejectedValue(new Error("db disconnected"));
     const res = await POST(signedRequest(bookingPayload("BOOKING_CREATED")));
     expect(res.status).toBe(500);
+    expect(state.captured).toHaveLength(1);
   });
 
   it("acknowledges an unmatched booking without mutating a lead", async () => {

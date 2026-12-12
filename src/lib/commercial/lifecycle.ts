@@ -302,6 +302,16 @@ export async function applyCalendarEvent(
     }
     const from = rows[0].lead_status as LeadStatus;
     const priorBooking = rows[0].calendar_event_id as string | null;
+    // A copy of an event already recorded is a duplicate, even if the lead has
+    // since moved to a newer booking.
+    const { rows: recorded } = await client.sql`
+      SELECT id FROM lead_events
+      WHERE event_type = ${eventType} AND external_id = ${externalId} LIMIT 1
+    `;
+    if (recorded.length > 0) {
+      await client.sql`ROLLBACK`;
+      return { ok: true, duplicate: true };
+    }
     // This single-booking lead model must not silently replace an already
     // attributed meeting when a different BOOKING_CREATED arrives later.
     // Legitimate provider reschedules use MEETING_RESCHEDULED with the

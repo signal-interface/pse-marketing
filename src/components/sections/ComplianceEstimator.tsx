@@ -1,5 +1,6 @@
 'use client';
 
+import { isDiscoveryMode } from "@/lib/bookingMode";
 import { useState } from 'react';
 import Link from 'next/link';
 import {
@@ -230,7 +231,7 @@ export function ComplianceEstimator() {
                 Want PSE to walk through this with you?
               </p>
               <Link href="/#demo" className="est-soft-ask__link">
-                Request a 30-minute demo &rarr;
+                {isDiscoveryMode() ? "Request a 15-minute discovery call" : "Request a 30-minute demo"} &rarr;
               </Link>
             </div>
           )}
