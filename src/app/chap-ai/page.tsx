@@ -1,3 +1,4 @@
+import { bookingCta, isDiscoveryMode } from "@/lib/bookingMode";
 import type { Metadata } from 'next';
 import Navbar from '@/components/layout/Navbar';
 import Footer from '@/components/layout/Footer';
@@ -32,7 +33,7 @@ export default function ChapAIPage() {
               </p>
               <div className="chap-hero__actions">
                 <a href="#try-chap-ai" className="chap-btn-primary">Try CHAP AI</a>
-                <Link href="/#demo" className="chap-btn-ghost">Request a Demo</Link>
+                <Link href="/#demo" className="chap-btn-ghost">{bookingCta()}</Link>
                 <a href="#how-it-works" className="chap-btn-ghost">See how it works</a>
               </div>
             </div>
@@ -78,9 +79,11 @@ export default function ChapAIPage() {
 
         {/* Section 6 — CTA */}
         <section className="chap-cta-section">
-          <h2>Explore PSE payroll governance through a guided demonstration.</h2>
-          <p>30-minute PSE demonstration using fixed synthetic payroll data. No customer payroll files are required.</p>
-          <Link href="/#demo" className="chap-btn-primary chap-btn-lg">Request a Demo</Link>
+          <h2>{isDiscoveryMode() ? "Talk with PSE about payroll governance." : "Explore PSE payroll governance through a guided demonstration."}</h2>
+          <p>{isDiscoveryMode()
+            ? "15-minute discovery call. No customer payroll files are required."
+            : "30-minute PSE demonstration using fixed synthetic payroll data. No customer payroll files are required."}</p>
+          <Link href="/#demo" className="chap-btn-primary chap-btn-lg">{bookingCta()}</Link>
         </section>
 
       </main>

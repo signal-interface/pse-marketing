@@ -6,6 +6,7 @@ import RevealOnScroll from "@/components/ui/RevealOnScroll";
 import { revealSuccessPanel } from "@/lib/ui/revealSuccessPanel";
 
 interface DemoRequestFormProps {
+  initialDiscoveryOnly?: boolean;
   source?: string;
   heading?: string;
   submitLabel?: string;
@@ -19,6 +20,7 @@ export default function DemoRequestForm({
   submitLabel = 'Request a Demo',
   confirmationMessage = "We'll reach out within one business day to schedule your walkthrough.",
   anchorId = 'demo',
+  initialDiscoveryOnly = false,
 }: DemoRequestFormProps) {
   const [formData, setFormData] = useState({
     firstName: "",
@@ -31,6 +33,7 @@ export default function DemoRequestForm({
   });
   const [submitted, setSubmitted] = useState(false);
   const [schedulingUrl, setSchedulingUrl] = useState<string | null>(null);
+  const [discoveryOnly, setDiscoveryOnly] = useState(initialDiscoveryOnly);
   const [submitting, setSubmitting] = useState(false);
   const successPanelRef = useRef<HTMLDivElement>(null);
   const successHeadingRef = useRef<HTMLHeadingElement>(null);
@@ -67,7 +70,8 @@ export default function DemoRequestForm({
         }),
       });
       if (res.ok) {
-        const payload = (await res.json().catch(() => ({}))) as { schedulingUrl?: unknown };
+        const payload = (await res.json().catch(() => ({}))) as { schedulingUrl?: unknown; discoveryOnly?: unknown };
+        setDiscoveryOnly(initialDiscoveryOnly || payload.discoveryOnly === true);
         // The server supplies this only for a new, validated lead and only
         // when secure scheduling is configured. Do not invent a booking URL.
         const candidate = payload.schedulingUrl;
@@ -115,12 +119,12 @@ export default function DemoRequestForm({
                   tabIndex={-1}
                   className="text-xl font-bold text-text mb-1.5 outline-none"
                 >
-                  {source.endsWith('-interest') ? 'You\u2019re on the list' : 'Demo request received'}
+                  {source.endsWith('-interest') ? 'You\u2019re on the list' : discoveryOnly ? 'Request received' : 'Demo request received'}
                 </h2>
                 <div className="text-[15px] text-text-secondary">
                   {schedulingUrl
-                    ? "Your request is in. You can schedule your PSE demonstration now."
-                    : confirmationMessage}
+                    ? discoveryOnly ? "Your request is in. Book a 15-minute discovery call to tell us what you need." : "Your request is in. You can schedule your PSE demonstration now."
+                    : discoveryOnly ? "Your request is in. We’ll follow up with scheduling details." : confirmationMessage}
                 </div>
                 {schedulingUrl && (
                   <a
@@ -128,7 +132,7 @@ export default function DemoRequestForm({
                     rel="noopener noreferrer"
                     className="mt-6 inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-lg bg-navy text-white font-semibold hover:bg-navy-dark"
                   >
-                    Schedule your PSE demonstration
+                    {discoveryOnly ? "Book a 15-minute PSE discovery call" : "Schedule your PSE demonstration"}
                     <ArrowRight size={17} aria-hidden="true" />
                   </a>
                 )}
@@ -147,7 +151,7 @@ export default function DemoRequestForm({
               </h2>
               <p className="text-[17px] text-text-secondary leading-[1.7] mb-8 max-w-[440px]">
                 Explore how PSE approaches payroll governance and validation
-                through a guided demonstration using fixed synthetic data.
+                {discoveryOnly ? "during a short discovery conversation. No employee data is needed." : "through a guided demonstration using fixed synthetic data."}
               </p>
 
               <div className="flex flex-col gap-4">
@@ -162,10 +166,10 @@ export default function DemoRequestForm({
                   </div>
                   <div>
                     <div className="text-sm font-semibold text-text">
-                      Guided PSE demonstration
+                      {discoveryOnly ? "15-minute discovery call" : "Guided PSE demonstration"}
                     </div>
                     <div className="text-[13px] text-text-secondary">
-                      Predefined scenarios using synthetic payroll data
+                      {discoveryOnly ? "Talk through your current payroll review process" : "Predefined scenarios using synthetic payroll data"}
                     </div>
                   </div>
                 </div>
@@ -180,10 +184,10 @@ export default function DemoRequestForm({
                   </div>
                   <div>
                     <div className="text-sm font-semibold text-text">
-                      30-minute session
+                      {discoveryOnly ? "15-minute session" : "30-minute session"}
                     </div>
                     <div className="text-[13px] text-text-secondary">
-                      Quick overview with live Q&amp;A
+                      {discoveryOnly ? "Discuss what you want to improve" : "Quick overview with live Q&A"}
                     </div>
                   </div>
                 </div>
@@ -198,7 +202,7 @@ export default function DemoRequestForm({
                   </div>
                   <div>
                     <div className="text-sm font-semibold text-text">
-                      Governed demonstration
+                      {discoveryOnly ? "No product demo" : "Governed demonstration"}
                     </div>
                     <div className="text-[13px] text-text-secondary">
                       No customer payroll records are required

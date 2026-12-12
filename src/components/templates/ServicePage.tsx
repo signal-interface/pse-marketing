@@ -1,3 +1,4 @@
+import { bookingCta } from "@/lib/bookingMode";
 import Link from 'next/link';
 import type { ServiceData } from '@/data/services';
 import Navbar from '@/components/layout/Navbar';
@@ -34,7 +35,7 @@ export function ServicePage({ service }: Props) {
             <p className="svc-sub-hero__sub">
               Powered by CHAP AI™ — Compliance, Helpdesk &amp; Automation Platform.
             </p>
-            <Link href="/#demo" className="svc-btn-primary">Request a Demo</Link>
+            <Link href="/#demo" className="svc-btn-primary">{bookingCta()}</Link>
           </div>
         </section>
 
@@ -121,7 +122,7 @@ export function ServicePage({ service }: Props) {
           <div className="svc-cta__inner">
             <h2>Explore {service.name} with PSE.</h2>
             <p>Personalized conversation focused on your payroll governance priorities.</p>
-            <Link href="/#demo" className="svc-btn-primary">Request a Demo</Link>
+            <Link href="/#demo" className="svc-btn-primary">{bookingCta()}</Link>
           </div>
         </section>
 

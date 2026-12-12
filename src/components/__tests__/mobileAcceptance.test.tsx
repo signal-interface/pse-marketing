@@ -86,8 +86,8 @@ describe("MOB-02 mobile menu toggle", () => {
 
 describe("MOB-01 success screen", () => {
   const SCHEDULING_URL = "https://cal.example.test/pse/demo";
-  // DemoRequestForm useState order: formData, submitted, schedulingUrl, submitting.
-  const successState = (url: string | null) => [undefined, true, url, false];
+  // DemoRequestForm useState order: formData, submitted, schedulingUrl, discoveryOnly, submitting.
+  const successState = (url: string | null, discoveryOnly = false) => [undefined, true, url, discoveryOnly, false];
 
   it("renders a scroll-margin panel with a programmatically focusable heading", () => {
     const markup = render(<DemoRequestForm />, successState(SCHEDULING_URL));
@@ -113,4 +113,21 @@ describe("MOB-01 success screen", () => {
     expect(markup).not.toContain("demo-success-panel");
     expect(markup).toContain("<form");
   });
+});
+
+
+it("discovery confirmation uses the server link, without the demo CTA", () => {
+  const discovery = "https://cal.com/founder/pse-discovery-call";
+  const markup = render(<DemoRequestForm />, [undefined, true, discovery, true, false]);
+  expect(markup).toContain(`href="${discovery}"`);
+  expect(markup).toContain("Book a 15-minute PSE discovery call");
+  expect(markup).not.toContain("Schedule your PSE demonstration");
+});
+
+it("discovery confirmation without a link promises follow-up and offers no booking", () => {
+  const markup = render(<DemoRequestForm />, [undefined, true, null, true, false]);
+  expect(markup).toContain("Your request is in. We\u2019ll follow up with scheduling details.");
+  expect(markup).not.toContain("cal.com");
+  expect(markup).not.toContain("Schedule your PSE demonstration");
+  expect(markup).not.toContain("Book a 15-minute");
 });

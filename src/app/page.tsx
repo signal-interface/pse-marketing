@@ -1,3 +1,4 @@
+import { bookingCta, isDiscoveryMode } from "@/lib/bookingMode";
 import Navbar from "@/components/layout/Navbar";
 import Footer from "@/components/layout/Footer";
 import Hero from "@/components/sections/Hero";
@@ -11,11 +12,13 @@ import InvestorInterest from "@/components/sections/InvestorInterest";
 import DemoRequestForm from "@/components/forms/DemoRequestForm";
 
 export default function Home() {
+  const discoveryOnly = isDiscoveryMode();
+  const bookingLabel = bookingCta();
   return (
     <div>
-      <Navbar />
+      <Navbar bookingLabel={bookingLabel} />
       <main>
-        <Hero />
+        <Hero bookingLabel={bookingLabel} />
         <TrustBar />
         <CredibilityStrip />
         <IndustryBar />
@@ -23,9 +26,9 @@ export default function Home() {
         <ChapAI />
         <InsightCarousel />
         <InvestorInterest />
-        <DemoRequestForm />
+        <DemoRequestForm heading={bookingLabel} submitLabel={bookingLabel} initialDiscoveryOnly={discoveryOnly} />
       </main>
-      <Footer />
+      <Footer bookingLabel={bookingLabel} />
     </div>
   );
 }
