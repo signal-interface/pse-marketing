@@ -45,6 +45,7 @@ vi.mock("@vercel/postgres", () => {
 
 import { POST } from "@/app/api/webhooks/calendar/route";
 import { GET as runReplay } from "@/app/api/cron/calendar-replay/route";
+import { missingBookings } from "../../../../scripts/reconcile-calendar.mjs";
 import { buildSchedulingUrl } from "@/lib/commercial/scheduling";
 
 const DISCOVERY = "https://cal.com/pse/pse-discovery-call";
@@ -354,5 +355,42 @@ describe.skipIf(!url)("calendar webhook against PostgreSQL", () => {
       "SELECT * FROM discovery_questionnaire_tokens", "CREATE TABLE z (a int)",
       "ALTER TABLE demo_requests ADD z int",
     ]) await expect(h.app.query(q), q).rejects.toThrow(/permission denied|must be owner/);
+  });
+
+  it.each(["DISCOVERY_COMPLETE", "QUALIFIED", "DISQUALIFIED", "QUESTIONNAIRE_COMPLETED"])(
+    "sends late cancellations and reschedules of a lead now %s to review",
+    async (status) => {
+      const id = await addLead("late@t.co");
+      await created(id, "late@t.co", "A");
+      await h.pool.query("UPDATE demo_requests SET lead_status = $2 WHERE id = $1", [id, status]);
+      expect(await cancelled("A")).toMatchObject({ handled: false });
+      expect(await moved("A", "B")).toMatchObject({ handled: false });
+      expect(await lead(id)).toEqual({ status, uid: "A" });
+      expect((await deliveries()).slice(1)).toEqual(["CANCELLED A REVIEW", "RESCHEDULED B REVIEW"]);
+    });
+
+  it("attributes and captures in one statement, so a lookup cannot fail on its own", async () => {
+    const id = await addLead("one@t.co");
+    h.failOnce = ["demo_requests", "demo_requests"];
+    expect(await created(id, "one@t.co", "A")).toEqual(BOOKED);
+  });
+
+  it("names the booking in the log when the database is unreachable", async () => {
+    const id = await addLead("down@t.co");
+    h.failOnce = Array(5).fill("INSERT INTO calendar_webhook_deliveries");
+    expect((await created(id, "down@t.co", "LOST")).status).toBe(500);
+    const logged = vi.mocked(console.error).mock.calls.flat().map(String).join(" ");
+    expect(logged).toContain("UNCAPTURED BOOKING_CREATED LOST");
+    expect(logged).not.toContain("down@t.co");
+    const { rows } = await h.pool.query("SELECT delivery_key, state FROM calendar_webhook_deliveries");
+    expect(missingBookings("LOST", rows)).toEqual(["LOST"]);
+  });
+
+  it("finds exactly the bookings absent from the full ledger", async () => {
+    const id = await addLead("led@t.co");
+    await created(id, "led@t.co", "A");
+    await moved("A", "B");
+    const { rows } = await h.pool.query("SELECT delivery_key, state FROM calendar_webhook_deliveries");
+    expect(missingBookings("A\nB\n\n C \nC\n", rows)).toEqual(["C"]);
   });
 });

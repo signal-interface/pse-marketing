@@ -277,7 +277,7 @@ export type CalendarLifecycleEvent = "MEETING_BOOKED" | "MEETING_RESCHEDULED" | 
 
 export type CalendarApplyResult =
   | { ok: true; duplicate: boolean }
-  | { ok: false; reason: "not_found" | "invalid_transition" | "booking_mismatch" };
+  | { ok: false; reason: "not_found" | "invalid_transition" | "booking_mismatch" | "lead_progressed" };
 
 export async function applyCalendarEvent(
   leadId: number,
@@ -346,6 +346,11 @@ export async function applyCalendarEvent(
     if (eventType !== "MEETING_BOOKED" && !matchesPriorBooking) {
       await client.sql`ROLLBACK`;
       return { ok: false, reason: "booking_mismatch" };
+    }
+    // A delayed change to an old meeting must not undo later sales progress.
+    if (eventType !== "MEETING_BOOKED" && from !== "MEETING_SCHEDULED" && from !== "NURTURE") {
+      await client.sql`ROLLBACK`;
+      return { ok: false, reason: "lead_progressed" };
     }
     const { rows: inserted } = await client.sql`
       INSERT INTO lead_events

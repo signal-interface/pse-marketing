@@ -196,36 +196,21 @@ function unsignedBookingAllowed(event: CalcomBookingEvent): boolean {
   }
 }
 
-/** Lead for a booking that carries its own attribution (reference or email). */
-async function resolveAttributedLead(event: CalcomBookingEvent): Promise<number | null> {
-  if (event.leadRef !== undefined) {
-    // Even an empty supplied reference is invalid, not a legacy absence.
-    // An explicitly supplied but invalid/unknown reference is never downgraded
-    // to email lookup. Otherwise a forged ref could target a different lead.
-    const leadId = verifyLeadRef(event.leadRef);
-    if (leadId === null) return null;
-    const { rows } = await sql`
-      SELECT id, email FROM demo_requests WHERE id = ${leadId}
-    `;
-    if (rows.length !== 1) return null;
-    // A valid attribution reference must still belong to the attendee.
-    // Prevents accidental linking of a forwarded booking URL.
-    const leadEmail = String(rows[0].email).toLowerCase();
-    return event.attendeeEmails.includes(leadEmail) ? leadId : null;
-  }
-
-  // Legacy/direct Cal.com bookings may contain no signed leadRef. Only
-  // reconcile automatically if exactly ONE lead matches exactly ONE distinct
-  // attendee; duplicate leads or multiple prospect emails require review.
-  if (!unsignedBookingAllowed(event)) return null;
-  const attendeeEmails = [...new Set(event.attendeeEmails)];
-  if (attendeeEmails.length !== 1) return null;
-  const { rows } = await sql`
-    SELECT id FROM demo_requests
-    WHERE lower(email) = ${attendeeEmails[0]}
-    LIMIT 2
-  `;
-  return rows.length === 1 ? (rows[0].id as number) : null;
+/**
+ * What may identify the lead, decided without the database: either a verified
+ * leadRef (which must still belong to an attendee) or, only when no reference
+ * was supplied, one distinct attendee email that must match exactly one lead.
+ * A supplied but invalid reference yields neither and never becomes an email
+ * lookup; otherwise a forged ref could target a different lead.
+ */
+function attributionClaim(event: CalcomBookingEvent): { refLeadId: number | null; email: string | null } {
+  if (event.leadRef !== undefined) return { refLeadId: verifyLeadRef(event.leadRef), email: null };
+  const emails = [...new Set(event.attendeeEmails)];
+  return {
+    refLeadId: null,
+    email: event.trigger === "BOOKING_CREATED" && unsignedBookingAllowed(event) && emails.length === 1
+      ? emails[0] : null,
+  };
 }
 
 /**
@@ -272,12 +257,12 @@ const EVENT_TYPES = {
 } as const;
 
 /** Cal.com may not redeliver, so absorb brief connection failures here. */
-async function withRetry<T>(work: () => Promise<T>): Promise<T> {
+async function withRetry<T>(work: () => Promise<T>, attempts = 3): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
       return await work();
     } catch (error) {
-      if (attempt === 3) throw error;
+      if (attempt === attempts) throw error;
       await new Promise((resolve) => setTimeout(resolve, attempt * 100));
     }
   }
@@ -386,22 +371,36 @@ export async function processCalendarDelivery(
   // Reschedules and cancellations without a reference are matched by booking
   // UID after capture, so a concurrent delivery cannot be missed.
   const needsAttribution = event.trigger === "BOOKING_CREATED" || event.leadRef !== undefined;
-  const leadId = needsAttribution ? await withRetry(() => resolveAttributedLead(event)) : null;
-  const state = needsAttribution && leadId === null ? "REVIEW" : "PENDING";
-  const reason = state === "REVIEW" ? "unattributed" : null;
+  const claim = attributionClaim(event);
   const key = `${event.trigger}:${externalIdFor(event)}`;
 
+  // Attribution and capture are one statement: if the database is reachable the
+  // delivery is recorded. If it is not, the log names the booking so it can be
+  // reconciled (docs/CALENDAR_WEBHOOK_RECONCILIATION.md).
   const { rows } = await withRetry(() => sql`
     INSERT INTO calendar_webhook_deliveries
       (delivery_key, trigger_event, booking_uid, previous_booking_uid,
        start_time, end_time, lead_id, state, reason)
-    VALUES
-      (${key}, ${event.trigger}, ${event.bookingUid}, ${event.previousBookingUid ?? null},
-       ${event.startTime ?? null}, ${event.endTime ?? null}, ${leadId}, ${state}, ${reason})
+    SELECT ${key}::text, ${event.trigger}::text, ${event.bookingUid}::text,
+           ${event.previousBookingUid ?? null}::text, ${event.startTime ?? null}::text,
+           ${event.endTime ?? null}::text, claim.lead_id,
+           CASE WHEN ${needsAttribution}::boolean AND claim.lead_id IS NULL THEN 'REVIEW' ELSE 'PENDING' END,
+           CASE WHEN ${needsAttribution}::boolean AND claim.lead_id IS NULL THEN 'unattributed' END
+    FROM (SELECT COALESCE(
+      (SELECT l.id FROM demo_requests l
+       WHERE l.id = ${claim.refLeadId}::bigint
+         AND lower(l.email) IN (
+           SELECT jsonb_array_elements_text(${JSON.stringify(event.attendeeEmails)}::jsonb))),
+      (SELECT MIN(l.id) FROM demo_requests l
+       WHERE lower(l.email) = ${claim.email}::text HAVING COUNT(l.id) = 1)
+    ) AS lead_id) claim
     ON CONFLICT (delivery_key) DO UPDATE SET updated_at = NOW()
     RETURNING id, trigger_event, delivery_key, booking_uid, previous_booking_uid,
               start_time, end_time, lead_id, state, reason
-  `);
+  `, 5).catch((error) => {
+    console.error(`[calendar-webhook:${requestId}] UNCAPTURED ${event.trigger} ${event.bookingUid}`);
+    throw error;
+  });
   const delivery = rows[0] as unknown as Delivery;
   if (delivery.state === "APPLIED") return "duplicate";
   if (delivery.state === "REVIEW") return "review";
